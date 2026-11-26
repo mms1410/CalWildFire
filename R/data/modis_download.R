@@ -1,65 +1,56 @@
-#-------------------------------------------------------------------------------
-#                 APPEEARS CREDENTIALS NECESSARY
-#-------------------------------------------------------------------------------
-library(sf)
-library(dotenv)
+library(fs)
+library(here)
+library(dplyr)
 library(appeears)
 #-------------------------------------------------------------------------------
-source("R/utils.R")
-config <- readYaml("data")
-cal <- readFile(path(getwd(), "data", "assets", "cal.gpkg"))
-start_year <- config$start_year
-end_year <- config$end_year
-apeears <- config$modis$appeears
-destination_dir <- dir_create(path(getwd(), "data", "raw"))
+source(path(here(), "R", "utils", "utils_io.R"))
+#-------------------------------------------------------------------------------
+config <- readYaml("config")
+paths <- config$paths
+
+destination_dir <- reduceYamlPath(paths$dir_raw)
+log_file <- reduceYamlPath(config$paths$file_appeears_log)
+checkmate::assertFileExists(log_file)
 #-------------------------------------------------------------------------------
 dotenv::load_dot_env()
-checkmate::assert("EARTHDATA_USER" %in% names(Sys.getenv()),
-                  "Expected to find 'EARTHDATA_USER' in environment to login at appeears")
-checkmate::assert("EARTHDATA_PASSWORD" %in% names(Sys.getenv()),
-                  "Expected to find 'EARTHDATA_PASSWORD' in environment to login at appeears")
-rs_set_key(user = Sys.getenv("EARTHDATA_USER"), password = Sys.getenv("EARTHDATA_PASSWORD"))
-query_start <- paste0(start_year, "-01", "-01")
-query_end <- paste0(end_year, "-12", "-31")
+checkmate::assert("APPEEARS_USERNAME" %in% names(Sys.getenv()),
+                  "Expected to find 'APPEEARS_USER' in environment to login at appeears api")
+checkmate::assert("APPEEARS_PWD" %in% names(Sys.getenv()),
+                  "Expected to find 'APPEEARS_PWD' in environment to login at appeears")
+user <- Sys.getenv()[["APPEEARS_USERNAME"]]
+user_pwd <- Sys.getenv()[["APPEEARS_PWD"]]
+if (user == "" || user_pwd == "") {
+  stop("APPEEARS_USERNAME or APPEEARS_PWD not found in .env")
+}
+appeears::rs_set_key(user = user, password = user_pwd)
 #-------------------------------------------------------------------------------
-# info:
-# available products => rs_products()
-# available layers => rs_layers(product_query)
+submitted <- read.table(log_file,
+                    sep = "|",
+                    header = TRUE,
+                    strip.white = TRUE,
+                    stringsAsFactors = FALSE) |>
+  mutate(key = paste0(task, "_", subtask, "_", product, "_", layer))
 
-# appeears config consists of one entry for each product containing 
-# further specifications
-available_products <- rs_products()
-for (item in names(apeears)) {
-  cat(paste0("Setup Query for Item '", item, "' ...\n"))
-  
-  
-  item_data <- apeears[[item]]
-  checkmate::assert(all(c("product", "layer") %in% names(item_data)))
-  available_layers <- rs_layers(item_data$product)
-  checkmate::assert(item_data$layer %in% unlist(available_layers$Layer))
-  
-  
-  query_frame <- data.frame(
-    task = item,
-    subtask = paste0(item_data$product, "_", item_data$product),
-    product = item_data$product,
-    layer = item_data$layer,
-    start = query_start,
-    end = query_end)
-  
-  task <- rs_build_task(
-    df = query_frame,
-    roi = cal,
-    format = "geotiff")
-  
-  query_request <- rs_request(
-    request = task,
-    user = Sys.getenv()[["EARTHDATA_USER"]],
-    transfer = TRUE,
-    path = destination_dir,
-    verbose = TRUE,
-    # if time out reached rs_transfer(id) can be used or task id looked up at appeears account
-    # where id is prompted at beginning of request to console
-    # or alternatively can be found in appeears account
-    time_out = 18000) #5h
+
+if (length(unique(submitted$key)) < nrow(submitted)) {
+  message("Found multiple submitted tasks with same key. Filter for newest versions...")
+  submitted <- submitted |>
+    group_by(key) |>
+    slice_max(timestamp, n = 1) |>
+    ungroup()
+}
+
+for (row in seq_along(submitted$key)) {
+  task <- submitted[row, ]
+  id <- task$task_id
+  message("Check request ", task$task_id, "...")
+  task_info <- appeears::rs_list_task(id, user)
+  status <- task_info$status
+  if (status == "pending") {
+    message("  -Task ", id, " is still pending, check next log entry...")
+  } else if (status == "processing") {
+    message("  -Task ", id, "is being processed right now, check next log entry...")
+  } else {
+    message("  -For task ", id, " some unhandled status '", status, "' is encountered, go to next log entry...")
+  }
 }
