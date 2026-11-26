@@ -9,10 +9,10 @@ library(fs)
 library(sf)
 library(fmesher)
 library(data.table)
-library(dplyr)
 library(inlabru)
 library(INLA)
 library(ggplot2)
+library(patchwork)
 library(dplyr)
 #-------------------------------------------------------------------------------
 source(path(here(), "R", "utils", "utils_io.R"))
@@ -20,281 +20,192 @@ source(path(here(), "R", "utils", "utils_mesh.R"))
 source(path(here(), "R", "utils", "utils_analysis.R"))
 source(path(here(), "R", "utils", "utils_geocomp.R"))
 source(path(here(), "R", "analysis", "components.R"))
-source(path(here(), "R", "analysis", "scalers.R"))
+source(path(here(), "R", "plots", "defaults.R"))
 #-------------------------------------------------------------------------------
 set.seed(123)
 bru_options_set(verbose = TRUE,
                 bru_verbose = 3,
                 bru_max_iter = 5,
                 num.threads = "2:2",
-                control.inla = list(strategy = "gaussian", int.strategy = "eb", diagonal = 1e-4),
+                control.inla = list(strategy = "simplified.laplace", int.strategy = "ccd", diagonal = 1e-4, cmin = 0),
                 control.compute = list(dic = TRUE, waic = TRUE, config = TRUE),
                 bru_int_args = list(method = "stable", nsub1 = 5, nsub2 = 3))
-
-end_date <- 2015 # need to match temporal mesh
+#-------------------------------------------------------------------------------
 crs_km <- calAlbersKm()
 ca_mld <- readFile("ca_mld.gpkg") |>
   st_transform(crs_km)
 ecoz <- readFile("ecoz_mld.gpkg")
-region_idx <- readFile("adj_lookup.rds")
-n_region <- nrow(region_idx)
+region_lookup <- readFile("ecoz_mld_lookup.rds")
+n_region <- nrow(region_lookup)
 graph_ecoz <- readFile("ecoz_mld.adj")
+#-------------------------------------------------------------------------------
+config <- readYaml("config")
 
-paths <- readYaml("paths")
+start_year <- as.integer(config$start_year)
+end_year <- as.integer(2009)
+
+paths <- config$paths
 destination_dir <- dir_create(reduceYamlPath(paths$dir_fits))
 cache_dir <- dir_create(reduceYamlPath(paths$dir_cache))
 mesh_dir <- dir_create(reduceYamlPath(paths$dir_mesh))
+plots_dir <- dir_create(reduceYamlPath(paths$dir_plots))
 #-------------------------------------------------------------------------------
-config <- readYaml("lgcp")
-
-int_spec <- paste0(path_ext_remove(config$integration$mesh_temp),
-                   "_",
-                   path_ext_remove(config$integration$mesh_spat))
-
-mesh_temp_int <- readFile(path(mesh_dir, config$integration$mesh_temp))
-mesh_spat_int <- readFile(path(mesh_dir, config$integration$mesh_spat))
-
-mesh_spat_tmax <- readFile(path(mesh_dir, config$fields$tmax$mesh_spat))
-mesh_temp_tmax <- readFile(path(mesh_dir, config$fields$tmax$mesh_temp))
-
-mesh_spat_vpdmax <- readFile(path(mesh_dir, config$fields$tmax$mesh_spat))
-mesh_temp_vpdmax <- readFile(path(mesh_dir, config$fields$vpdmax$mesh_temp))
-
-mesh_spat_vs <- readFile(path(mesh_dir, config$fields$vs$mesh_spat))
-mesh_temp_vs <- readFile(path(mesh_dir, config$fields$vs$mesh_temp))
-
-mesh_spat_ppt <- readFile(path(mesh_dir, config$fields$ppt$mesh_spat))
-mesh_temp_ppt <- readFile(path(mesh_dir, config$fields$ppt$mesh_temp))
-
-saveModel <- saveModelFactory(destination_dir, paste0("lgcp_", int_spec))
+config <- readYaml("analysis")
+ips_spec <- paste0(sub(" ", "", config$lgcp$mesh_temp_by), "_", sub("int_", "", config$lgcp$mesh_spat_int), "_", end_year)
+saveModel <- saveModelFactory(destination_dir, paste0("lgcp_", ips_spec))
 #-------------------------------------------------------------------------------
-cache_name_ips <- paste0("ips_", int_spec, ".rds")
-cache_name_fit <- paste0("lgcp_", int_spec, ".rds")
-cache_name_fires <- "fires_2015.gpkg"
-cache_name_tmax <- paste0("tmax_", end_date, ".gpkg")
-cache_name_vpdmax <- paste0("vpdmax_", end_date, ".gpkg")
-cache_name_vs <- paste0("vs_", end_date, ".gpkg")
-cache_name_ppt <- paste0("ppt_", end_date, ".gpkg")
+cache_name_ips <- paste0("ips_", ips_spec, ".rds")
+cache_name_fit <- paste0("lgcp_", ips_spec, "_ ", "_", end_year, ".rds")
+cache_name_fires <- paste0("fires", "_", end_year, ".gpkg")
 #===============================================================================
 #                              Data
 #===============================================================================
-# Fire Locations
 if (file_exists(path(cache_dir, cache_name_fires))) {
   fires <- readFile(cache_name_fires)
 } else {
   fires <- readFile("calfire.gpkg") |>
-    filter(year(date) <= end_date) |>
-    mutate(time = as.numeric(date)) |>
-    addRoadDistance() |>
+    filter(year(date) <= end_year) |>
     addRastToSfPoint("evi.tif", "evi") |>
     addRastToSfPoint("lai.tif", "lai") |>
-    addEcozToSf(ecoz) |>
-    left_join(region_idx, by = "region") |>
+    addRastToSfPoint("ppt.tif", "ppt") |>
+    addRastToSfPoint("tmax.tif", "tmax") |>
+    addRastToSfPoint("vs.tif", "vs") |>
+    addEcozToSf(ecoz) |> 
+    left_join(region_lookup, by = "region") |>
+    imputeRaster(c("tmax", "ppt", "vs", "evi", "lai")) |>
+    addRoadDistance() |>
+    st_transform(crs_km) |>
+    filter(!is.na(region)) |>
     mutate(time = as.numeric(date),
-           area_scaled = scale_area(area)) |>
-    st_transform(crs_km)
+           month = lubridate::month(date),
+           vs_scaled  = sqrt(vs) + 1,
+           distance_road_scaled = log1p(distance_road),
+           lai_scaled = log1p(lai),
+           evi_scaled = log1p(evi),
+           area_scaled = log1p(area))
+  
   st_write(fires, path(cache_dir, cache_name_fires), append = FALSE)
-}
-
-# Latent Field vpdmax
-if (file_exists(path(cache_dir, cache_name_vpdmax))) {
-  vpdmax <- readFile(cache_name_vpdmax)
-} else{
-  vpdmax <- readFile(config$fields$vpdmax$data)[year(date) <= end_date][sample(.N, config$fields$vpdmax$n_sample)]
-  vpdmax <- vpdmax |>
-    st_as_sf(coords = c("x", "y"), crs = st_crs(ecoz)) |>
-    mutate(time = as.numeric(date)) |>
-    addEcozToSf(ecoz) |>
-    left_join(region_idx, by = "region") |>
-    addCoastDistance() |>
-    addRastToSfPoint("dem.tif", "elevation") |>
-    st_transform(crs_km) |>
-    mutate(value_scaled = scale_vpdmax(value))
-  st_write(vpdmax, path(cache_dir, cache_name_vpdmax), append = FALSE)
-}
-
-# Latent Field tmax
-if (file_exists(path(cache_dir, cache_name_tmax))) {
-  tmax <- readFile(cache_name_tmax)
-} else{
-  tmax <- readFile(config$fields$tmax$data)[year(date) <= end_date][sample(.N, config$fields$tmax$n_sample)]
-  tmax <- tmax |>
-    st_as_sf(coords = c("x", "y"), crs = st_crs(ecoz)) |>
-    mutate(time = as.numeric(date)) |>
-    addEcozToSf(ecoz) |>
-    left_join(region_idx, by = "region") |>
-    addCoastDistance() |>
-    addRastToSfPoint("dem.tif", "elevation") |>
-    st_transform(crs_km) |>
-    mutate(value_scaled = scale_tmax(value))
-  st_write(tmax, path(cache_dir, cache_name_tmax), append = FALSE)
-}
-
-# Latent Field vs
-if (file_exists(path(cache_dir, cache_name_vs))) {
-  vs <- readFile(cache_name_vs)
-} else{
-  vs <- readFile(config$fields$vs$data)[year(date) <= end_date][sample(.N, config$fields$vs$n_sample)]
-  vs <- vs |>
-    st_as_sf(coords = c("x", "y"), crs = st_crs(ecoz)) |>
-    mutate(time = as.numeric(date)) |>
-    addEcozToSf(ecoz) |>
-    left_join(region_idx, by = "region") |>
-    addCoastDistance() |>
-    addRastToSfPoint("dem.tif", "elevation") |>
-    st_transform(crs_km) |>
-    mutate(value_scaled = scale_vs(value))
-  st_write(vs, path(cache_dir, cache_name_vs), append = FALSE)
-}
-
-
-# Latent Field ppt
-if (file_exists(path(cache_dir, cache_name_ppt))) {
-  ppt <- readFile(cache_name_ppt)
-} else{
-  ppt <- readFile(config$fields$ppt$data)[year(date) <= end_date][sample(.N, config$fields$ppt$n_sample)]
-  ppt <- ppt |>
-    st_as_sf(coords = c("x", "y"), crs = st_crs(ecoz)) |>
-    mutate(time = as.numeric(date)) |>
-    addEcozToSf(ecoz) |>
-    left_join(region_idx, by = "region") |>
-    addCoastDistance() |>
-    addRastToSfPoint("dem.tif", "elevation") |>
-    st_transform(crs_km)
-  st_write(ppt, path(cache_dir, cache_name_ppt), append = FALSE)
 }
 #===============================================================================
 #                              Integration Points
 #===============================================================================
+mesh_temp <- initTempMesh(start_year,
+                          end_year,
+                          by = config$lgcp$mesh_temp_by)
+mesh_spat_int <- readFile(path("mesh", paste0(config$lgcp$mesh_spat_int, ".rds")))
+
 if (file_exists(path(cache_dir, cache_name_ips))) {
   ips <- readFile(cache_name_ips)
 } else {
   checkmate::assert(fm_crs(mesh_spat_int) == st_crs(ca_mld))
-  integration_mesh <- fmesher::fm_int(domain  = list(geometry = mesh_spat_vpdmax, time  = mesh_temp_int),
-                              samplers = ca_mld)
+  integration_mesh <- fmesher::fm_int(domain   = list(geometry = mesh_spat_int,
+                                                    time     = mesh_temp),
+                                      samplers = ca_mld)
   # integration points assumed to have covariate values
   ips <- integration_mesh |>
     mutate(date = as.Date(time)) |>
-    filter(year(date) <= end_date) |>
-    addRastToSfPoint("evi.tif", "evi") |> # coastline na
-    addRastToSfPoint("lai.tif", "lai") |> # no na
+    filter(year(date) <= end_year) |>
+    addRastToSfPoint("evi.tif", "evi") |> 
+    addRastToSfPoint("lai.tif", "lai") |> 
+    addRastToSfPoint("ppt.tif", "ppt") |>
+    addRastToSfPoint("tmax.tif", "tmax") |>
+    addRastToSfPoint("vs.tif", "vs") |>
     addRoadDistance() |>
     addEcozToSf(ecoz) |>
-    left_join(region_idx, by = "region")
+    mutate(month = month(date))
+
+  ips <- ips |>
+    imputeEcoz(ecoz) |>
+    left_join(region_lookup, by = "region")
+
+  ips <- ips |>
+    imputeRaster(c("tmax", "vs", "ppt", "lai", "evi"))
   
+  ips <- ips |>
+    mutate(vs_scaled  = sqrt(vs) + 1,
+           distance_road_scaled = log1p(distance_road),
+           lai_scaled = log1p(lai),
+           evi_scaled = log1p(evi))
+
   saveRDS(ips, path(cache_dir, cache_name_ips))
 }
+
+colSums(is.na(ips))
+colSums(is.na(fires))
+
+tmax_total_mean <- mean(c(fires$tmax, ips$tmax))
+tmax_total_sd <- sd(c(fires$tmax, ips$tmax))
+fires$tmax_scaled <- (fires$tmax - tmax_total_mean) / tmax_total_sd
+ips$tmax_scaled <- (ips$tmax  - tmax_total_mean) / tmax_total_sd
 #-------------------------------------------------------------------------------
-fires$distance_road <- log1p(fires$distance_road)
-ips$distance_road <- log1p(ips$distance_road)
-hist(c(fires$distance_road, ips$distance_road))
-sum(c(is.na(fires$distance_road), is.na(ips$distance_road)))
-
-fires$lai <- log1p(fires$lai)
-ips$lai <- log1p(ips$lai)
-hist(c(fires$lai, ips$lai))
-
-fires$evi <- log1p(fires$evi)
-ips$evi <- log1p(ips$evi)
-hist(c(fires$evi, ips$evi))
-#===============================================================================
-#                              SPDE Specification
-#===============================================================================
-getPriors <- function(name) {
-  prs <- unlist(config$fields[[name]]$prior_range)
-  prt <- unlist(config$fields[[name]]$prior_temp)
-  psigma <- unlist(config$fields[[name]]$prior_sigma)
-  return(list(prs = prs, prt = prt, psigma = psigma))
+doPlot <- function(values_list, variable_name) {
+  n_obs <- length(unlist(values_list))
+  
+  plt_all <- ggplot() +
+    geom_histogram(aes(x = unlist(values_list)), bins = ceiling(sqrt(n_obs))) +
+    labs(subtitle = "integration points & fire locations", x = "")
+  
+  plt_ips <- ggplot() +
+    geom_histogram(aes(x = values_list$ips), bins = ceiling(sqrt(length(values_list$ips)))) +
+    labs(subtitle = "integration points", x = "")
+  
+  plt_fires <- ggplot() +
+    geom_histogram(aes(x = values_list$fires), bins = ceiling(sqrt(length(values_list$fires)))) +
+    labs(subtitle = "fire locations", x = "")
+  plts <- plt_all + plt_ips + plt_fires
+  
+  ggsave(path(plots_dir, paste0("hist_", variable_name, "_fit.png")), plot = plts)
+  plts
 }
 
-priors_spacetime <- list(prs = c(700, 0.05), prt = c(1, 0.5), psigma = c(1, 0.05))
-
-spde_102_tmax <- initSeperableSPDE(mesh_spat_tmax, mesh_temp_tmax, getPriors("tmax"))
-spde_102_vpdmax <- initSeperableSPDE(mesh_spat_vpdmax, mesh_temp_vpdmax, getPriors("vpdmax"))
-spde_102_ppt <- initSeperableSPDE(mesh_spat_ppt, mesh_temp_ppt, getPriors("ppt"))
-spde_102_vs <- initSeperableSPDE(mesh_spat_vs, mesh_temp_vs, getPriors("vs"))
-
-cmp_field_102_tmax <- bru_comp_list(~ -1 + field_tmax(main = list(space = geometry, time = time), model = spde_102_tmax))
-cmp_field_102_vpdmax <- bru_comp_list(~ -1 + field_vpdmax(main = list(space = geometry, time = time), model = spde_102_vpdmax))
-cmp_field_102_vs <- bru_comp_list(~ -1 + field_vs(main = list(space = geometry, time = time), model = spde_102_vs))
-cmp_field_102_ppt <- bru_comp_list(~ -1 + field_ppt(main = list(space = geometry, time = time), model = spde_102_ppt))
+list(ips = ips$tmax_scaled, fires = fires$tmax_scaled) |> doPlot("tmax")
 #===============================================================================
-#                              Components Latent Fields
-#===============================================================================
-cmp_intercept_tmax <- initCmpIntercept("tmax")
-cmp_elevation_tmax <- initCmpElevation("tmax", n_region)
-cmp_coast_distance_tmax <- initCmpCoastDistance("tmax", n_region)
-
-cmp_intercept_vpdmax <- initCmpIntercept("vpdmax")
-cmp_elevation_vpdmax <- initCmpElevation("vpdmax", n_region)
-cmp_coast_distance_vpdmax <- initCmpCoastDistance("vpdmax", n_region)
-
-cmp_intercept_ppt <- initCmpIntercept("ppt")
-cmp_elevation_ppt <- initCmpElevation("ppt", n_region)
-cmp_coast_distance_ppt <- initCmpCoastDistance("ppt", n_region)
-
-cmp_intercept_vs <- initCmpIntercept("vs")
-cmp_elevation_vs <- initCmpElevation("vs", n_region)
-cmp_coast_distance_vs <- initCmpCoastDistance("vs", n_region)
-
-cmp_tmax <- c(cmp_intercept_tmax,
-              cmp_elevation_tmax,
-              cmp_coast_distance_tmax,
-              cmp_field_102_tmax)
-
-cmp_vpdmax <- c(cmp_intercept_vpdmax,
-                cmp_elevation_vpdmax,
-                cmp_coast_distance_vpdmax,
-                cmp_field_102_vpdmax)
-
-cmp_ppt <- c(cmp_intercept_ppt,
-             cmp_elevation_ppt,
-             cmp_coast_distance_ppt,
-             cmp_field_102_ppt)
-
-cmp_vs <- c(cmp_intercept_vs,
-            cmp_elevation_vs,
-            cmp_coast_distance_vs,
-            cmp_field_102_vs)
-
-obs_model_tmax <- bru_obs(value_scaled ~ Intercept_tmax + effect_elevation_tmax + effect_coast_distance_tmax + field_tmax,
-                          family = "gaussian",
-                          data   = tmax)
-
-obs_model_vpdmax <- bru_obs(value_scaled ~ Intercept_vpdmax + effect_elevation_vpdmax + effect_coast_distance_vpdmax + field_vpdmax,
-                            family = "gaussian",
-                            data   = vpdmax)
-
-obs_model_ppt <- bru_obs(value ~ Intercept_ppt + effect_elevation_ppt + effect_coast_distance_ppt + field_ppt,
-                         family = "tweedie",
-                         data = ppt)
-
-obs_model_vs <- bru_obs(value_scaled ~ Intercept_vs + effect_elevation_vs + effect_coast_distance_vs + field_vs,
-                        family = "gamma",
-                        data   = vs)
+knots <- mesh_temp$loc
+fires$time_idx <- apply(abs(outer(fires$time, knots, "-")),1, which.min)
+ips$time_idx <- apply(abs(outer(ips$time, knots, "-")),1, which.min)
+n_time <- length(knots)
 #===============================================================================
 #                           Components Intensity
 #===============================================================================
 cmp_intercept <- initCmpIntercept()
-cmp_lai <- bru_comp_list(~ -1 + effect_lai(lai, model = "linear"))
-cmp_evi <- bru_comp_list(~ -1 + effect_evi(evi, model = "linear"))
+cmp_lai <- bru_comp_list(~ -1 + effect_lai(lai_scaled, model = "linear"))
+cmp_evi <- bru_comp_list(~ -1 + effect_evi(evi_scaled, model = "linear"))
+cmp_tmax <- bru_comp_list(~ -1 + effect_tmax(tmax_scaled, model = "linear"))
+cmp_ppt <- bru_comp_list(~ -1 + effect_ppt(ppt, model = "linear")) 
+cmp_vs <- bru_comp_list(~ -1 + effect_vs(vs_scaled, model = "linear"))
 
-cmp_intercept_mark <- initCmpIntercept("mark")
+cmp_spatial <- bru_comp_list(~ -1 + effect_spatial(region_idx,
+                                                 model = "besag",
+                                                 graph = graph_ecoz,
+                                                 constr = TRUE,
+                                                 scale.model = TRUE))
 
-cmp_lgcp <- c(cmp_vs, cmp_intercept_mark, cmp_intercept, cmp_lai, cmp_evi)
+cmp_temporal <- bru_comp_list(~ -1 + effect_temporal(main = month,
+                                                 model = "seasonal",
+                                                 season.length = 12,
+                                                 values = 1:12,
+                                                 constr = TRUE,
+                                                 hyper = list(prec = list(prior = "pc.prec", param = c(1, 0.05)))))
 
-obs_model_lgcp <-  bru_obs(formula = geometry + time ~  Intercept + effect_evi + effect_lai  + field_vs  + field_tmax,
+fires$woy <- lubridate::isoweek(fires$date)
+ips$woy <- lubridate::isoweek(ips$date)
+spde_random_field <- inla.spde2.pcmatern(mesh_spat_int,
+                                         prior.range = c(10, 0.05),
+                                         prior.sigma = c(1, 0.05))
+cmp_sptmp <- bru_comp_list(~ -1 + effect_sptmp(geometry,
+                                               model = spde_random_field,
+                                               group = woy,
+                                               control.group = list(model = "ar1", cyclic = TRUE)))
+
+cmp_lgcp <- c(cmp_intercept, cmp_lai, cmp_evi, cmp_ppt, cmp_vs, cmp_tmax, cmp_spatial, cmp_temporal, cmp_sptmp)
+obs_model_lgcp <-  bru_obs(formula = geometry + time ~ Intercept + effect_evi + effect_lai + effect_ppt + effect_vs + effect_tmax +
+                                     effect_spatial + effect_temporal + effect_sptmp,
                            family  = "cp",
                            data    = fires,
                            ips     = ips)
 
-obs_model_mark <- bru_obs(formula = area_scaled ~ Intercept_mark + effect_evi + effect_lai,
-                          family  = "gaussian",
-                          data    = fires)
-
+gc();
 fit_lgcp <- bru(cmp_lgcp,
                 obs_model_lgcp,
-                obs_model_mark,
-                obs_model_vs)
-           
-saveModel(fit_lgcp, "lgcp_vs_tmax")
+                options = list(safe = TRUE))
+saveModel(fit_lgcp, "lgcp")
