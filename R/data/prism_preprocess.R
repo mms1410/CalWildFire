@@ -1,16 +1,15 @@
 library(terra)
-library(checkmate)
 library(fs)
 library(here)
 #-------------------------------------------------------------------------------
-source("R/utilss.R")
-config <- readYaml("data")
-prism_variables <- config$prism$variables
-prism_folders <- dir_ls(path(getwd(), "data", "raw", "prism"),
-                         regexp = paste0(prism_variables, collapse = "|"))
-destination_dir <- path(here(), "data", "raw")
+source(path(here(), "R", "utils", "utils_io.R"))
 #-------------------------------------------------------------------------------
-checkmate::assert(length(target_folders) == length(prism_variables))
+config <- readYaml("config")
+prism_variables <- config$prism$variables
+prism_folders <- dir_ls(reduceYamlPath(config$paths$dir_raw), regexp = paste0(prism_variables, collapse = "|"))
+destination_dir <- reduceYamlPath(config$paths$dir_prep)
+#-------------------------------------------------------------------------------
+checkmate::assert(length(prism_folders) == length(prism_variables))
 for (target_folder in target_folders) {
   prism_variable <- basename(target_folder)
   cat(paste0("Aggregate .tif files for variable '", prism_variable, "'\n"))
