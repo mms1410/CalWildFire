@@ -45,9 +45,9 @@ if (!is.null(lag_var)) {
 }
 #-------------------------------------------------------------------------------
 config <- readYaml("analysis")
-config_general <- readYaml("config")
-paths <- config_general[["paths"]]
-train_years <- seq(readYaml("config")[["start_train"]], readYaml("config")[["end_train"]])
+settings <- readYaml("settings")
+paths <- settings[["paths"]]
+train_years <- seq(readYaml("settings")[["start_train"]], readYaml("settings")[["end_train"]])
 dir_cache <- dir_create(reduceYamlPath(paths$dir_cache))
 ca_mld <- readFile("ca_mld.gpkg")
 all_vars <- c("vs", "ppt", "tmax")
