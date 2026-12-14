@@ -8,165 +8,192 @@ library(inlabru)
 library(INLA)
 library(dplyr)
 library(INLAspacetime)
+library(fs)
 #-------------------------------------------------------------------------------
 source(path(here(), "R", "utils", "utils_io.R"))
-source(path(here(), "R", "utils", "utils_mesh.R"))
 source(path(here(), "R", "utils", "utils_analysis.R"))
 source(path(here(), "R", "utils", "utils_geocomp.R"))
 source(path(here(), "R", "analysis", "components.R"))
-source(path(here(), "R", "analysis", "scalers.R"))
 #-------------------------------------------------------------------------------
 set.seed(123)
 
 args_commandline <- commandArgs(trailingOnly = TRUE)
-variable_name <- args_commandline[1]
+variablename <- args_commandline[1]
+checkmate::assertChoice(variablename, c("ppt", "tmax", "vs"))
 
-checkmate::assertChoice(variable_name, c("ppt", "vpdmax", "tmax", "vs"))
+config_analysis <- readYaml("analysis")
+config_field <- readYaml("analysis")[["fields"]]
+mesh_spat_spec <- config_field$mesh_spatial
+assertString(mesh_spat_spec)
 
-conf <- readYaml("fields")
-conf <- conf[[variable_name]]
+mesh_temp_spec <- config_field$mesh_temporal
+assertList(mesh_temp_spec)
+assertSubset("by", names(mesh_temp_spec))
 
-general <- readYaml("general")
-train_years <- seq(general$start_train, general$end_train)
+bru_spec <- config_field[[variablename]]
 
-ecoz <- readFile("ecoz_mld.gpkg")
-region_idx <- readFile("adj_lookup.rds")
-n_region <- nrow(region_idx)
+config_general <- readYaml("config")
+train_years <- seq(config_general$start_train, config_general$end_train)
+#!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+train_and_test_years <- seq(2004, 2010)
+train_years <- seq(2004, 2009)
+#!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
 graph_ecoz <- readFile("ecoz_mld.adj")
-crs_km <- calAlbersKm()
+crs_km <- getCalAlbersKm()
 
-paths <- readYaml("paths")
+paths <- config_general$paths
 destination_dir <- reduceYamlPath(paths$dir_fits)
 cache_dir <- reduceYamlPath(paths$dir_cache)
 data_dir <- reduceYamlPath(paths$dir_grid)
+
+printMsg <- function(msg){
+  message(paste0(paste(rep("=", 75), collapse = ""),"\n", msg,"\n", paste(rep("=", 75), collapse = "")))
+}
 #-------------------------------------------------------------------------------
 bru_options_set(verbose = TRUE,
                 bru_verbose = 3,
-                num.threads = "2:2",
+                num.threads = "1:1",
                 control.inla = list(strategy = "simplified.laplace", int.strategy = "ccd", diagonal = 1e-4),
                 control.compute = list(dic = TRUE, waic = TRUE, mlik = TRUE, config = TRUE))
 
-checkmate::assertList(conf)
-checkmate::assert("n_sample" %in% names(conf))
-checkmate::assert("mesh_temp" %in% names(conf))
-checkmate::assert("mesh_spat" %in% names(conf))
-checkmate::assert("data" %in% names(conf))
 
-mesh_name_temp <- conf$mesh_temp
-mesh_name_spat <- conf$mesh_spat
 
-mesh_temporal <- readFile(path("mesh", paste0(mesh_name_temp, ".rds")))
-mesh_spatial <- readFile(path("mesh", paste0(mesh_name_spat, ".rds")))
+mesh_temporal_d2 <- initTempMesh(head(train_and_test_years, 1), tail(train_and_test_years, 1),  mesh_temp_spec$by , 2)
+mesh_temporal_d1 <- initTempMesh(head(train_and_test_years, 1), tail(train_and_test_years, 1),  mesh_temp_spec$by , 1)
 
-conf_spec <- paste0(variable_name, "_", mesh_name_temp, "_", mesh_name_spat)
-saveModel <- saveModelFactory(destination_dir, conf_spec)
-#-------------------------------------------------------------------------------
-# cache data
-if (file_exists(path(cache_dir, paste0(conf_spec, ".gpkg")))) {
-  geodata <- readFile(path(cache_dir, paste0(conf_spec, ".gpkg")))
-} else {
-  geodata <- readFile(conf$data) |>
-    filter(year(date) %in% train_years)
-  
-  geodata <- geodata[sample(.N, conf$n_sample)] |>
-    addEcozTbl(st_crs(ecoz), ecoz = ecoz) |>
-    left_join(region_idx, by = "region") |>
-    addCoastDistanceTbl(st_crs(ecoz)) |>
-    addRastToTbl(st_crs(ecoz), "dem.tif", "elevation") |>
-    st_as_sf(coords = c("x", "y"), crs = st_crs(ecoz)) |>
-    st_transform(crs_km) |>
-    mutate(time = as.numeric(date),
-           value_scaled = scale_variable(value, variable_name))
+mesh_spat_path <- path(reduceYamlPath(paths$dir_mesh), paste0(mesh_spat_spec, ".rds"))
+assertFileExists(mesh_spat_path)
 
-  st_write(geodata, path(cache_dir, paste0(conf_spec, ".gpkg")), append = FALSE)
+mesh_spatial <- readFile(mesh_spat_path)
+
+spec_temp <- paste0(head(train_and_test_years, 1), "-", tail(train_and_test_years, 1),
+                    "-", gsub("\\s+", "", gsub("\\bweeks?\\b", "w", gsub("\\bdays?\\b", "d", config_field$mesh_temporal$by))))
+config_spec <- paste0(variablename, "_",spec_temp, "_", mesh_spat_spec)
+saveModel <- function(fit_object, fit_spec){
+  saveRDS(fit_object, path(destination_dir, paste0(config_spec, "_", fit_spec, ".rds")))
 }
-#-------------------------------------------------------------------------------
-cmp_intercept <- initCmpIntercept(variable_name)
-cmp_elevation <- initCmpElevation(variable_name, n_region)
-cmp_coast_distance <- initCmpCoastDistance(variable_name, n_region)
-cmp_region <- initCmpBesag(variable_name, graph_ecoz)
+#===============================================================================
+#                           Assemble training data (ips + fires)
+#===============================================================================
+## fires
+cache_fire <- path(cache_dir, paste0("fires_", head(train_years, 1), "-",  tail(train_and_test_years, 1), ".gpkg"))
+if (!file.exists(cache_fire)) {
+  msg <- sprintf("Expected to find '%s' to fit covariable-field", cache_fire)
+  stop(msg)
+}
 
-cmp_base <- c(cmp_intercept, cmp_elevation, cmp_coast_distance)
-form_base <- reformulate(paste0(c("Intercept", "effect_elevation", "effect_coast_distance"), "_", variable_name),
-                         response = "value_scaled")
+train_fires <- readFile(cache_fire) |>
+  filter(lubridate::year(date) %in% train_years) |>
+  select(date, region ,region_idx, all_of(variablename))
+  
 #-------------------------------------------------------------------------------
+## ips
+cache_ips <- path(cache_dir, paste0("ips_", spec_temp, "_", mesh_spat_spec, ".rds"))
+if (!file.exists(cache_ips)) {
+  msg <- sprintf("Expected to find '%s' to fit covariable-field", cache_ips)
+  stop(msg)
+}
+
+train_ips <- readFile(cache_ips) |>
+  filter(lubridate::year(date) %in% train_years) |>
+  select(date, region ,region_idx, all_of(variablename))
+#-------------------------------------------------------------------------------
+data_train <- dplyr::bind_rows(train_fires, train_ips) |>
+  mutate(woy = lubridate::isoweek(date))
+#===============================================================================
+#                                 Field Model
+#===============================================================================
+cmp_intercept <- initCmpIntercept(variablename)
+cmp_base <- c(cmp_intercept)
+form_base <- as.formula(sprintf("%s ~ Intercept_%s", variablename, variablename))
+# #-------------------------------------------------------------------------------
 # separable kronecker model
 spde_kron <- inla.spde2.pcmatern(mesh_spatial,
-                                prior.sigma = unlist(conf$prior_sigma),
-                                prior.range = unlist(conf$prior_range))
+                                prior.sigma = unlist(bru_spec$prior_sigma),
+                                prior.range = unlist(bru_spec$prior_range))
 
-cmp_field_kron <- initCmpKroneckerField(variable_name, mesh_temporal, spde_kron)
+cmp_field_kron <- initCmpKroneckerField(variablename,spde_kron, "woy")
 
-if (!file_exists(path(destination_dir, paste0(conf_spec, "_kron.rds")))) {
-  form <-  update(form_base, as.formula(sprintf("~. + field_kron_%s", variable_name)))
-  fit_kron <- bru(components = c(cmp_base, cmp_field_kron),
-               bru_obs(formula = form,
-                       family = conf$family,
-                       data = geodata))
+form <- update(form_base, as.formula(sprintf("~. + effect_field_kron_%s", variablename)))
 
-  message("save model kron...")
-  saveModel(fit_kron, "kron")
-}
+
+printMsg("fit model kronecker")
+fit_kron <- bru(components = c(cmp_base, cmp_field_kron),
+                bru_obs(formula = form,
+                        family = bru_spec$family,
+                        data = data_train))
+message("save model...")
+saveModel(fit_kron, "kron")
 #-------------------------------------------------------------------------------
-priors_spacetime <- list(prs = unlist(conf$prior_range),
-                         prt = unlist(conf$prior_temp),
-                         psigma = unlist(conf$prior_sigma))
+priors_spacetime <- list(prs = unlist(bru_spec$prior_range),
+                         prt = unlist(bru_spec$prior_time),
+                         psigma = unlist(bru_spec$prior_sigma))
 #-------------------------------------------------------------------------------
-# separable diffusion
-spde_102 <- initSeperableSPDE(mesh_spatial, mesh_temporal, priors_spacetime)
-cmp_field_102 <- initCmpDiffusionField(variable_name, "102")
+# separable diffusion 102
 
-if (!file_exists(path(destination_dir, paste0(conf_spec, "_sDiff.rds")))) {
-  fit_102 <- bru(components = c(cmp_base, cmp_field_102),
-                 bru_obs(formula = update(form_base, as.formula(sprintf("~. + field_102_%s", variable_name))),
-                         family = conf$family,
-                         data = geodata))
+spde_102 <- initSeperableDiffusionSPDE(mesh_spatial,
+                                       mesh_temporal_d1,
+                                       priors_spacetime)
+
+cmp_field_102 <- initCmpDiffusionField(variablename, "102", spde_102)
+
+printMsg("fit model Diffusion 102")
+fit_102 <- bru(components = c(cmp_base, cmp_field_102), 
+               bru_obs(formula = update(form_base, as.formula(sprintf("~. + effect_field_102_%s", variablename))),
+                       family = bru_spec$family,
+                       data = data_train))
   
-  message("save model sDiff...")
-  saveModel(fit_102, "sDiff")
-}
+message("save model sDiff...")
+saveModel(fit_102, "sDiff")
 #-------------------------------------------------------------------------------
-# critical diffusion
+# critical diffusion 121
 
-spde_121 <- initCriticalDiffusionSPDE(mesh_spatial, mesh_temporal, priors_spacetime)
-cmp_field_121 <- initCmpDiffusionField(variable_name, "121")
+spde_121 <- initSeperableDiffusionSPDE(mesh_spatial,
+                                       mesh_temporal_d1,
+                                       priors_spacetime)
 
-if (!file_exists(path(destination_dir, paste0(conf_spec, "_cDiff.rds")))) {
-  fit_121 <- bru(components = c(cmp_base, cmp_field_121),
-               bru_obs(formula = update(form_base, as.formula(sprintf("~. + field_121_%s", variable_name))),
-                       family = conf$family,
-                       data = geodata))
-  message("save model cDiff...")
-  saveModel(fit_121, "cDiff")
-}
+cmp_field_121 <- initCmpDiffusionField(variablename, "121", spde_121)
+
+printMsg("fit model Diffusion 121")
+fit_121 <- bru(components = c(cmp_base, cmp_field_121), 
+               bru_obs(formula = update(form_base, as.formula(sprintf("~. + effect_field_121_%s", variablename))),
+                       family = bru_spec$family,
+                       data = data_train))
+
+message("save model cDiff...")
+saveModel(fit_121, "cDiff")
 #-------------------------------------------------------------------------------
-# separable diffusion order2
+# separable diffusion order2 202
 
-spde_202 <- initSperable2SPDE(mesh_spatial, mesh_temporal, priors_spacetime)
-cmp_field_202 <- initCmpDiffusionField(variable_name, "202")
+spde_202 <- initSeperableDiffusionSPDE(mesh_spatial,
+                                       mesh_temporal_d1,
+                                       priors_spacetime)
 
+cmp_field_202 <- initCmpDiffusionField(variablename, "202", spde_202)
 
-if (!file_exists(path(destination_dir, paste0(conf_spec, "_s2Diff.rds")))) {
-  fit_202 <- bru(components = c(cmp_base, cmp_field_202),
-               bru_obs(formula = update(form_base, as.formula(sprintf("~. + field_202_%s", variable_name))),
-                       family = conf$family,
-                       data = geodata))
+printMsg("fit model Diffusion 202")
+fit_202 <- bru(components = c(cmp_base, cmp_field_202), 
+               bru_obs(formula = update(form_base, as.formula(sprintf("~. + effect_field_202_%s", variablename))),
+                       family = bru_spec$family,
+                       data = data_train))
 
-  message("save model s2Diff")
-  saveModel(fit_202, "s2Diff")
-}
+message("save model s2Diff...")
+saveModel(fit_202, "s2Diff")
 #-------------------------------------------------------------------------------
-# iterated diffusion
+# iterated diffusion 220
 
-spde_220 <- initInteratedDiffusionSPDE(mesh_spatial, mesh_temporal, priors_spacetime)
-cmp_field_220 <- initCmpDiffusionField(variable_name, "220")
+spde_220 <- initSeperableDiffusionSPDE(mesh_spatial,
+                                       mesh_temporal_d1,
+                                       priors_spacetime)
 
-if (!file_exists(path(destination_dir, paste0(conf_spec, "_iDiff.rds")))) {
-  fit_220 <- bru(components = c(cmp_base, cmp_field_220),
-               bru_obs(formula = update(form_base, as.formula(sprintf("~. + field_220_%s", variable_name))),
-                       family = conf$family,
-                       data = geodata))
+cmp_field_220 <- initCmpDiffusionField(variablename, "220", spde_220)
 
-  message("save model iDiff")
-  saveModel(fit_220, "iDiff")
-}
+printMsg("fit model Diffusion 220")
+fit_220 <- bru(components = c(cmp_base, cmp_field_220), 
+               bru_obs(formula = update(form_base, as.formula(sprintf("~. + effect_field_220_%s", variablename))),
+                       family = bru_spec$family,
+                       data = data_train))
+
+message("save model iDiff...")
+saveModel(fit_220, "iDiff")
