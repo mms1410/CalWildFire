@@ -1,0 +1,42 @@
+data_cache:
+  # data names specify training + test periods
+  fires: fires_2004-2010.gpkg  # fire location and covariates
+  fires_lags: fires_lags_all_2004-2010.rds  # lagged values for meterological covariates
+  ips: ips_2004-2010-1w_mesh_mld_3.gpkg  # int. point locations and covariates
+  ips_lags: ips_lags_all_2004-2010-1w_mesh_mld_3.rds  # lagged values 
+  
+out_of_sample_covariates:
+  # data names specify train period
+  ppt: ppt_2004-2009-1w_mesh_mld_3_kron.rds
+  vs: vs_2004-2009-1w_mesh_mld_3_kron.r
+  tmax: tmax_2004-2009-1w_mesh_mld_3_kron.r
+  
+intensity:
+  mesh_spat_int: mesh_mld_3
+  mesh_spat_field: mesh_mld_3
+  mesh_temporal:
+    by: 1 weeks
+  prior_temp: [1, 0.1]
+  prior_range: [10, 0.5]
+  prior_sigma: [1, 0.05]
+
+fields:
+  # single fields used to predict covariables for out of sample intensity prediction
+  mesh_spatial: mesh_mld_3
+  mesh_temporal:
+    by: 1 weeks
+  ppt:
+    prior_range: [50, 0.1]
+    prior_sigma: [1, 0.05]
+    prior_time: [1, 0.1]
+    family: tweedie
+  tmax:
+    prior_range: [50, 0.1]
+    prior_sigma: [1, 0.05]
+    prior_time: [1, 0.1]
+    family: gaussian
+  vs:
+    prior_range: [50, 0.1]
+    prior_sigma: [1, 0.05]
+    prior_time: [1, 0.1]
+    family: gamma

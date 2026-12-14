@@ -1,0 +1,42 @@
+start_year: 2004
+end_year: 2024
+start_train: 2004
+end_train: 2023
+start_test: 2024
+end_test: 2024
+crs: 3310 # this is ca-albers projection: WGS 84 <=> EPSG: 4326
+
+paths:
+  dir_prep: ["data", "preprocessed"]
+  dir_raw: ["data", "raw"]
+  dir_aux: ["data", "auxiliary"]
+  dir_cache: ["data", "cache"]
+  dir_fits: ["assets", "fits"]
+  dir_plots: ["assets", "plots"]
+  dir_mesh: ["assets", "mesh"]
+  file_appeears_log: .log-appeears
+# data:
+#   coastline:
+#     url: https://services9.arcgis.com/wwVnNW92ZHUIr0V0/arcgis/rest/services/Coastal_Zone_Boundary/FeatureServer/0
+#   ecoz:
+#     url: https://dmap-prod-oms-edc.s3.us-east-1.amazonaws.com/ORD/Ecoregions/ca/ca_eco_l3.zip
+#   calfire:
+#     url: https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/California_Historic_Fire_Perimeters/FeatureServer/0
+#   prism:
+#     url: https://data.prism.oregonstate.edu/time_series/us/an/800m/ 
+#     variables: [ppt, tmax, vpdmax]
+#   caltran:
+#     url: https://caltrans-gis.dot.ca.gov/arcgis/rest/services/CHhighway/All_Roads/FeatureServer/0/query?outFields=*&where=1%3D1&f=geojson
+#   gridmet:
+#     url: https://www.northwestknowledge.net/metdata/data/
+#     variables: vs
+#   appeears:
+#     evi:
+#       product: MOD13A1.061
+#       layer: _500m_16_days_EVI
+#     lai:
+#       product: MOD15A2H.061
+#       layer: Lai_500m
+#     dem:
+#       product: NASADEM_NC.001
+#       layer: NASADEM_HGT
