@@ -9,14 +9,23 @@ source(path(here(), "R", "utils", "utils_io.R"))
 source(path(here(), "R", "utils", "utils_geocomp.R"))
 #-------------------------------------------------------------------------------
 config <- readYaml("data")
-general <- readYaml("general")
-ca_crs <- st_crs(general$crs)
+settings <- readYaml("settings")
+
+ca_crs <- st_crs(settings$crs)
+assertClass(ca_crs, "crs")
+
 ca_mld <- readFile("ca_mld.gpkg")
+assertClass(ca_mld, "sf")
+
 mask_mainland <- readFile(path(here(), "data", "auxiliary", "ca_mld.gpkg"))
-start_year = general$start_year
-end_year = general$end_year
+
+start_year = settings$start_year
+end_year = settings$end_year
+
 calfire_url <- config$calfire$url
-destination_dir <- dir_create(path(here(), "data", "preprocessed"))
+checkmate::assertString(calfire_url)
+
+destination_dir <- dir_create(reduceYamlPath(settings$paths$dir_prep))
 #-------------------------------------------------------------------------------
 calfire <- esri2sf(calfire_url)
 
