@@ -1,6 +1,6 @@
 library(fs)
-library(scales)
 library(sf)
+library(fmesher)
 library(dplyr)
 library(lubridate)
 library(checkmate)
@@ -8,201 +8,312 @@ library(checkmate)
 source(path(getwd(), "R", "utils", "utils_io.R"))
 source(path(getwd(), "R", "utils", "utils_geocomp.R"))
 #-------------------------------------------------------------------------------
-
 #===============================================================================
-#                             Data Query
+#                             Data Handling
 #===============================================================================
 
 
-#-------------------------------------------------------------------------------
-
-#'
-#' @param fires
-#' @param cache
-#' @param filename
-#' @param dir_cache
-#'
-cacheFires <- function(fires = NULL, filename = "fires_chached.gpkg", dir_cache = path(here(), "data", "cache")) {
+imputePredictionVariable <- function(sf_frame,varname, model) {
   
-  checkmate::assertString(filename)
-  checkmate::assertString(dir_cache)
+  checkmate::assertClass(sf_frame, "sf")
+  checkmate::assertChoice(varname, c("tmax", "vs", "ppt"))
+  checkmate::assertSubset(c("date", "geometry", varname), colnames(sf_frame))
   
-  if (file_exists(path(dir_cache, filename))) {
-    return(readFile(path(dir_cache, filename)))
-  }
+  sf_frame <- readFile(file.choose())
+  model_file <- "/home/mms1410/Documents/02_gl/calwildfire/assets/fits/tmax_2009-1w_mesh_mld_3_kron.rds"
+  model <- readFile(model_file)
   
-  checkmate::assertClass(fires, "sf")
-  
-  fires <- fires |>
-    addRastToSfPoint("evi.tif", "evi") |>
-    addRastToSfPoint("lai.tif", "lai") |>
-    addRastToSfPoint("tmax.tif", "tmax") |>
-    addRoadDistance() |>
-    addCoastDistance()
-  
-  dir_create(dir_cache)
-  
-  st_write(fires, path(dir_cache, filename), append = FALSE)
-  message(sprintf("Cached fires at: %s", path(dir_cache, filename)))
-  return(fires)
 }
 
 
-#' Combine spatial integration mesh with temporal mesh to a spatial-temporal integration scheme
-#' 
-#' @param spat_ips
-#' @param mesh_temporal
-#' @param samplers
-#' @param filename
-#' @param dir_cache
 #'
-cacheIntegrationMesh <- function(mesh_int = NULL, mesh_temporal = NULL, samplers = NULL, filename = "int_grid_cached.rds", dir_cache = path(here(), "data", "cache")) {
+#' @apram lag_files_list names list of lag frames. Names should correspond to variables
+#'
+#'
+addLags <- function(sf_frame, lag_files_list) {
   
-  checkmate::assertString(filename)
-  checkmate::assertString(dir_cache)
+  checkmate::assertClass(sf_frame, "sf")
+  checkmate::assertList(lag_files_list)
+  checkmate::asserChoice()
   
-  if (file_exists(path(dir_cache, filename)))  {
-    return(readRDS(path(dir_cache, filename)))
-  }
+  sf_frame <- readFile("ips_masked_2004-2006_mesh_mld_3.rds")
   
+  sample_checks_row <- sample(seq(1, nrow(sf_frame)), 100)
+  result <- sf_frame
   
-  checkmate::assertClass(mesh_int, "fm_mesh_2d")
-  checkmate::assertClass(mesh_temporal, "fm_mesh_1d")
-  checkmate::assertClass(samplers, "sf")
-  
-  message(sprintf("Setup integration grid %s...", filename))
-  
-  
-  
-  message("created spatial-temporal integration mesh, query covariates now...")
-  
-  int_mesh <- int_mesh |>
-    mutate(date = as.Date(time)) |>
-    addRastToSfPoint("evi.tif", "evi") |>
-    addRastToSfPoint("lai.tif", "lai") |>
-    addRoadDistance()
-  
-  message("Data query finished")
-  dir_create(dir_cache)
-  saveRDS(int_mesh, path(dir_cache, filename))
-  message(sprintf("Cached integration grid at: %s", path(dir_cache, filename)))
-  return(int_mesh)
-}
-
-
-
-filterInsideMesh <- function(fires, mesh) {
-  
-  fires |>
-    filter(st_within_logical(geometry,fm_as_sfc(mesh)))
-}
-
-
-cacheDataMeteo <- function(filename, variable) {
-  
-  matches <- getFileMatches(filename)
-  
-  if (length(matches) == 0) {
+  for (variable_name in names(lag_files_list)) {
     
+    lags <- readFile(lag_files_list[[variable_name]])
+    checkmate::assertSubset(c("geometry", "date"), colnames(lags))
+    
+    if (nrow(sf_frame) != nrow(lags)) {
+      stop(sprintf("Cannot add lags %s since the number of rows differ from frame to append to\n
+                   lag frame has %d rows and sf_frame has %d rows", lag_files_list[[variable_name]], nrow(lags), nrow(sf_frame)))
+    }
+    smpl1 <- sf_frame[sample_checks_row, c("geometry", "date")]
+    smpl2 <- lags[sample_checks_row, c("geometry", "date")]
+    if (!all(smpl1 == smpl2)) {
+      stop(sprintf("Cannot add lags %s since dates and/or geometries do not match. Expected same order and values.", lag_files_list[[variable_name]]))
+    }
+    result <- bind_cols(result, st_drop_geometry(select(lags, -date)))
   }
+  return(result)
 }
 
+
+createDataCache <- function(sf_frame) {
+  
+  checkmate::assertClass(sf_frame , "sf")
+  checkmate::assert("geometry" %in% colnames(sf_frame))
+  checkmate::assert(any(c("date", "time") %in% colnames(sf_frame)))
+  
+  if ("date" %in% colnames(sf_frame)) {
+    sf_frame <- mutate(sf_frame, time = as.numeric(date))
+  } else {
+    sf_frame <- mutate(sf_frame, date = as.Date(time))
+  }
+  
+  
+  ecoz <- readFile("ecoz_mld.gpkg")
+  region_lookup <- readFile("ecoz_mld_lookup.rds")
+  crs_km <- getCalAlbersKm()
+  
+  message("Query covariates (this can take some time...)")
+  sf_frame <- sf_frame |>
+    mutate(month = lubridate::month(date),
+           woy = lubridate::isoweek(date)) |>
+    addEcozToSf(ecoz) |> 
+    imputeEcoz(ecoz) |>
+    left_join(region_lookup, by = "region") |>
+    addRastToSfPoint("evi.tif", "evi") |> 
+    addRastToSfPoint("lai.tif", "lai") |> 
+    addRastToSfPoint("ppt.tif", "ppt") |>
+    addRastToSfPoint("tmax.tif", "tmax") |>
+    addRastToSfPoint("vs.tif", "vs") |>
+    imputeRaster(c("tmax", "vs", "ppt", "lai", "evi")) |>
+    addRoadDistance()
+  message("Finished covariates query")
+  
+  return(sf_frame)
+}
 
 #===============================================================================
-
-buildScaler <- function(mu, sigma) {
-  force(mu); force(sigma)
-  scaler <- scales::trans_new(name      = "standardize",
-                              transform = function(x) (x - mu) / sigma,
-                              inverse   = function(z) z * sigma + mu)
-  attr(scaler, "mu_train")    <- mu
-  attr(scaler, "sigma_train") <- sigma
-  return(scaler)
+#                             Mesh
+#===============================================================================
+meshInfoPriorRange <- function(spatial_mesh) {
+  
+  checkmate::assertClass(spatial_mesh, "fm_mesh_2d")
+  
+  el <- getMeshEdgeLengths(spatial_mesh)
+  
+  info <- c(min(el), mean(el), median(el), max(el))
+  
+  info_string <- paste(c("min", "mean", "median", "max"), round(info, 2), collapse = "\n", sep = ": ")
+  
+  lower <- round(info, 2) * 3
+  upper <- round(info, 2) * 5
+  range_recommended <- paste(c("min", "mean", "median", "max"), paste(lower, "--", upper, sep = ""), sep = ": ", collapse = "\n")
+  msg <- paste0("Suggested prior Range should be at least 3-5 times as large as 'typical edge length'. Edge info(in mesh units):\n", info_string,
+                "\nThe recommended range should be >= than:\n", range_recommended)
+  message(msg)
 }
 
 
-makeScaler <- function(dtbl) {
-  checkmate::assertNames(colnames(dtbl), must.include = "value")
-  mu    <- mean(dtbl$value, na.rm = TRUE)
-  sigma <- sd(dtbl$value, na.rm = TRUE)
-  return(buildScaler(mu, sigma))
+getMeshEdgeLengths <- function(mesh_spatial) {
+  
+  checkmate::assertClass(mesh_spatial, "fm_mesh_2d")
+  
+  triangles <- mesh_spatial$graph$tv
+  edges <- rbind(triangles[, c(1, 2)],
+                 triangles[, c(2, 3)],
+                 triangles[, c(3, 1)])
+  
+  p1 <- mesh_spatial$loc[edges[, 1], 1:2]
+  p2 <- mesh_spatial$loc[edges[, 2], 1:2]
+  edge_lengths <- sqrt(rowSums((p1 - p2)^2))
+  
+  return(edge_lengths)
 }
 
 
-getTrainYears <- function(sequence = FALSE) {
+getMeshNodes <- function(spat_mesh) {
   
-  config <- readYaml("data")
-  if (sequence)
-    return(seq(config$start_train, config$end_train))
+  checkmate::assertClass(spat_mesh, "fm_mesh_2d")
   
-  return(c(as.Date(paste0(config$start_train, "-01", "-01")),
-           as.Date(paste0(config$end_train, "-12", "-31"))
-           ))
+  locs <- as.data.frame(spat_mesh$loc)[c("V1", "V2")]
+  crs <- fm_crs(spat_mesh)
+  pts <- st_as_sf(x = locs,
+                  coords = colnames(locs)[1:2],
+                  crs  = fm_crs(spat_mesh))
+  
+  return(pts)
 }
 
-setScaler <- function(variable_name, tbl_spec, destination_dir = path("assets", "scalers")) {
+getMeshEdgeInfo <- function(mesh_spatial) {
   
-  checkmate::assertCharacter(variable_name)
-  checkmate::assertCharacter(tbl_spec)
+  el <- getMeshEdgeLengths(mesh_spatial)
   
+  edge_stats <- data.frame(Metric = c("Minimum", "Mean", "Median", "Maximum"),
+                           Length = c(min(el), mean(el), median(el), max(el)))
+}
+
+
+maskMesh <- function(spat_mesh, mask) {
   
-  scaler_file <- paste0("scaler_", variable_name, "_", tbl_spec, ".rds")
+  checkmate::assertClass(spat_mesh, "fm_mesh_2d")
+  checkmate::assert(inherits(mask, "sfc_POLYGON") || inherits(mask, "sf"))
+  checkmate::assert(fm_crs(spat_mesh) == st_crs(mask))
   
-  if (length(searchFile(scaler_file)) == 1) {
-    scaler <- readFile(scaler_file)
-  } else {
-    dtbl <- readFile(paste0(variable_name, "_", tbl_spec, ".csv"))
-    scaler <- makeScaler(dtbl)
-    message(sprintf("Save new %s to %s", scaler_file, destination_dir))
-    dir_create(destination_dir)
-    saveRDS(scaler, path(destination_dir, scaler_file))
+  nodes <- getMeshNodes(spat_mesh)
+  
+  idx <- st_within(nodes, mask, sparse = FALSE) 
+  
+  return(list(masked = nodes[idx, ],
+              non_masked  = nodes[!idx,],
+              idx = idx))
+}
+
+
+getMeshConfig <- function(spat_mesh_name) {
+  config <- readYaml("mesh")
+  if (!spat_mesh_name %in% names(config))
+    return(list())
+  return(config[[spat_mesh_name]])
+}
+
+getMeshInfo <- function(spat_mesh, infoString = TRUE) {
+  
+  checkmate::assertClass(spat_mesh, "fm_mesh_2d")
+  
+  edges <- rbind(spat_mesh$graph$tv[, c(1, 2)],
+                 spat_mesh$graph$tv[, c(2, 3)],
+                 spat_mesh$graph$tv[, c(3, 1)])
+  e <- nrow(unique(t(apply(edges, 1, sort))))
+  v <- spat_mesh$n
+  t <- nrow(spat_mesh$graph$tv)
+  
+  result <- c(v = v, e = e, t = t)
+  if (!infoString)
+    return(result)
+  
+  return(paste(c("verices", "edges", "triangles"), result, sep = ":", collapse = ", "))
+}
+
+
+getDateSeq <- function(year_start, year_end, by) {
+  
+  checkmate::assertInteger(year_start)
+  checkmate::assertInteger(year_end)
+  checkmate::assert(year_start <= year_end)
+  
+  date_start <- lubridate::make_date(year_start, 1,1)
+  date_end <- lubridate::make_date(year_end, 12, 31)
+  
+  dates_seq <- seq.Date(from = date_start, to = date_end, by = by)
+  if (dates_seq[length(dates_seq)] != date_end) {
+    dates_seq <- c(dates_seq, date_end)
   }
-  return(scaler)
+  return(dates_seq)
 }
 
 
 
+initTempMesh <- function(year_start, year_end, by, d = 2) {
+  
+  checkmate::assertIntegerish(year_start)
+  checkmate::assertIntegerish(year_end)
+  checkmate::assert(year_start <= year_end)
+  checkmate::assert(d %in% c(1,2))
 
-queryStation <- function(raster) {
-  
-  
-  ca_mld <- readFile("cal_mld.gpkg")
-  
-  stations <- readFile("stations.gpkg") |>
-    st_transform(st_crs(raster))
-  
-  values <- terra::extract(raster, stations)
-  
-  # stations <- readr::read_fwf("https://www.ncei.noaa.gov/pub/data/ghcn/daily/ghcnd-stations.txt",
-  #                       col_positions = readr::fwf_positions(start = c(1,  13, 22, 32, 39, 42, 73, 77, 81),
-  #                                                     end =   c(11, 20, 30, 37, 40, 71, 75, 79, 85),
-  #                                                     col_names = c("id", "latitude", "longitude", "elevation", "state", "name", "gsn_flag", "hcn_crn_flag", "wmo_id")))
-  #  stations <- stations |>
-  #    dplyr::filter(state == "CA") |>
-  #    st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
-  # st_write(stations, path(here(), "data", "auxiliary", "stations.gpkg"), append = FALSE)
-  # 
+  date_seq <- getDateSeq(year_start, year_end, by)
+  return(fm_mesh_1d(as.numeric(date_seq), d = d))
 }
 
-
-getEvalGrid <- function(start_date, end_date, by = "day", cellsize = 5) {
+getMeshDual <- function(mesh_spatial) {
   
-  eval_dates <- seq.Date(from = start_date, end_date, by = by)
+  checkmate::assertClass(mesh_spatial, "fm_mesh_2d")
   
-  eval_grid <- st_sf(geometry = st_make_grid(ca_mld, what = "centers", cellsize = cellsize)) |>
-    st_filter(ca_mld) |>
-    mutate(id = row_number())
-  
-  eval_grid <- tidyr::crossing(id = eval_grid$id, date = eval_dates) |>
-    left_join(eval_grid, by = "id") |>
-    st_as_sf()
-  
-  return(eval_grid)
+  return(INLAspacetime::mesh.dual(mesh_spatial, returnclass = "sf"))
 }
 
-
-saveModelFactory <- function(destination_dir, spec) {
-    return(function(model, model_spec){
-      saveRDS(model, path(destination_dir, paste0("fit_", spec, "_", model_spec, ".rds")))
-    })
+getMeshTemporal <- function(by, start_year, end_year, d = 2) {
+  
+  checkmate::assertString(by)
+  checkmate::assertIntegerish(start_year)
+  checkmate::assertIntegerish(end_year)
+  checkmate::assertChoice(d, c(1, 2))
+  
+  dates <- getDateSeq(start_year, end_year, by)
+  return(fm_mesh_1d(loc = as.numeric(seq.Date(from = start_date, to = end_date, by = by, degree = d))))
 }
+#===============================================================================
+# FROM  https://github.com/Koroxal/EMbru-code/blob/main/code_em_stage1.R
+
+
+
+# gamma copula transformation
+gamma.t <- function(x, a, b) {
+  bru_forward_transformation(qgamma, x, a, b)
+}
+# uniform copula transformation
+unif.t <- function(x, a, b) {
+  bru_forward_transformation(qunif, x, min = a, max = b)
+}
+# log-gaussian copula transformation
+loggaus.t <- function(x, m, s) {
+  bru_forward_transformation(qlnorm, x, meanlog = m, sdlog = s)
+}
+
+# exponential copula transformation
+exp.t <- function(x, e) {
+  bru_forward_transformation(qexp, x, rate = e)
+}
+
+# inversions
+
+# gamma copula transformation
+gamma.t.inv <- function(x, a, b) {
+  bru_inverse_transformation(pgamma, x, a, b)
+}
+# uniform copula transformation
+unif.t.inv <- function(x, a, b) {
+  bru_inverse_transformation(punif, x, min = a, max = b)
+}
+# log-gaussian copula transformation
+loggaus.t.inv <- function(x, m, s) {
+  bru_inverse_transformation(plnorm, x, meanlog = m, sdlog = s)
+}
+
+# exponential copula transformation
+exp.t.inv <- function(x, e) {
+  bru_inverse_transformation(pexp, x, rate = e)
+}
+##  Scale change
+
+internal_to_natural <- function(param, link.functions, inverse = FALSE) {
+  if (inverse) {
+    values <- c(
+      link.functions$mu.inv(param[1]),
+      link.functions$K0.inv(param[2]),
+      link.functions$w.inv(param[3]),
+      link.functions$sig.inv(param[4])
+    )
+  } else {
+    values <- c(
+      link.functions$mu(param[1]),
+      link.functions$K0(param[2]),
+      link.functions$w(param[3]),
+      link.functions$sig(param[4])
+    )
+  }
+  if (inverse) {
+    names(values) <- c("theta_mu", "theta_k0", "theta_w", "theta_sigma")
+  } else {
+    names(values) <- c("mu", "k0", "w", "sigma")
+  }
+  values
+}
+#===============================================================================
+
+
+

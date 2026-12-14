@@ -4,10 +4,12 @@ library(tools)
 library(httr2)
 library(sf)
 library(terra)
-library(spdep)
 #-------------------------------------------------------------------------------
 
-
+#'
+#'
+#'
+#'
 reduceYamlPath <- function(yaml_path) {
   Reduce(path, yaml_path, init = here())
 }
@@ -31,43 +33,12 @@ getGeozipPath <- function(zip_path) {
 }
 
 
-#' # TODO: improve
-#' 
-#' #' Look for given filename_pattern in cwd.
-#' #'
-#' #' If multiple matches exists priority will be given to files in 'preprocesses' by default
-#' #'
-#' #' @param filename_pattern string of pattern to be used in regex for search
-#' #' @param source_dir folder which is recursively searched for filename_pattern
-#' #' @param priority_dir folder with priority in case of multiple matches
-#' #'
-#' .searchFile <- function(filename_pattern, source_dir = getwd(), priority_dir = "preprocessed") {
-#'   
-#'   potential_files <- dir_ls(source_dir, recurse = TRUE, type = "file", regexp = filename_pattern)
-#'   if (length(potential_files) > 1) {
-#'     idx <- grepl(pattern = priority_dir, potential_files)
-#'     if (any(idx)) {
-#'       return(potential_files[idx])
-#'     }
-#'     return(0)
-#'   }
-#'   if (length(potential_files) == 0) {
-#'     message(sprintf("No match for %s ", filename_pattern))
-#'     return(-1)
-#'   }
-#'     
-#'   return(potential_files)
-#' }
-
-
-
 #'
 #'
 #'
 getFileMatches <- function(file_pattern, source_dir = here::here()) {
   return(dir_ls(source_dir, recurse = TRUE, type  = "file", regexp = file_pattern))
 }
-
 
 
 
@@ -200,27 +171,4 @@ setPath <- function(dir_seq, make = TRUE) {
     return(dir_create(p))
   
   return(p)
-}
-#-------------------------------------------------------------------------------
-headMessage <- function(to_print) {
-  
-  checkmate::assertString(to_print)
-  
-  sep <- strrep("=", 78)
-  message(paste(sep, to_print, sep, sep = "\n"))
-}
-
-infoMessage <- function(to_print) {
-  
-  checkmate::assertString(to_print)
-  
-  malus <- nchar(to_print)
-  if (malus >= 78) {
-    message(to_print)
-    return(NULL)
-  }
-  nlines <- ceiling((78 - malus - 2) / 2)
-  plines <- paste0(rep("=", nlines), collapse = "")
-  message(paste0(plines, " ", to_print, " ", plines), collapse = "")
-  return(NULL)
 }

@@ -7,21 +7,143 @@ library(dplyr)
 library(tidyr)
 library(data.table)
 library(rnaturalearth)
+library(future.apply)
+library(progressr)
+library(purrr)
+library(FNN)
+library(lubridate)
 #-------------------------------------------------------------------------------
 source(path(here(), "R", "utils", "utils_io.R"))
 #-------------------------------------------------------------------------------
 
+
+findDates <- function(query_dates, reference_dates, backward_only = FALSE,  ties = c("earlier", "later")) {
+  
+  checkmate::assertClass(query_dates, "Date")
+  checkmate::assertClass(reference_dates, "Date")
+  
+  ies <- match.arg(ties)
+  
+  query_dates <- lubridate::as_date(query_dates)
+  ref_dates_sorted <- sort(unique(as_date(reference_dates)))
+  
+  if (backward_only) {
+    idx <- findInterval(query_dates, ref_dates_sorted)
+    result <- as_date(rep(NA, length(query_dates)))
+    valid <- idx > 0L
+    result[valid] <- ref_dates_sorted[idx[valid]]
+    return(result)
+  }
+  
+  # bidirectional nearest date
+  idx <- findInterval(query_dates, ref_dates_sorted)
+  
+  idx_lo <- pmax(idx, 1L)
+  idx_hi <- pmin(idx + 1L, length(ref_dates_sorted))
+  
+  d_lo <- abs(query_dates - ref_dates_sorted[idx_lo])
+  d_hi <- abs(query_dates - ref_dates_sorted[idx_hi])
+  
+  take_hi <- d_hi < d_lo | (d_hi == d_lo & ties == "later")
+  
+  result_idx <- ifelse(take_hi, idx_hi, idx_lo)
+  return(ref_dates_sorted[result_idx])
+}
+
+
+
+queryNearestRasterValue <- function(sf_frame, raster, max_dist = Inf, temporal_match_strict = TRUE, threads = 4L) {
+  
+  checkmate::assertClass(sf_frame, "sf")
+  checkmate::assertClass(raster, "SpatRaster")
+  checkmate::assertSubset(c("geometry", "date"), colnames(sf_frame))
+  checkmate::assertClass(sf_frame$date, "Date")
+  checkmate::assertFlag(temporal_match_strict)
+  
+  r_crs <- terra::crs(raster)
+  if (sf::st_crs(sf_frame) != sf::st_crs(r_crs)) {
+    sf_frame <- sf::st_transform(sf_frame, r_crs)
+  }
+  
+  xy   <- sf::st_coordinates(sf_frame)[, 1:2, drop = FALSE]
+  n    <- nrow(xy)
+  nlyr <- terra::nlyr(raster)
+  
+  layer_dates <- terra::time(raster)
+  if (is.null(layer_dates)) {
+    stop("Raster has no time attribute (terra::time(raster) is NULL).")
+  }
+  layer_dates <- as.Date(layer_dates)
+  
+  # temporal matching: latest layer on or before each date
+  lyr_date <- findDates(sf_frame$date, layer_dates, backward_only = TRUE)
+  if (anyNA(lyr_date)) {
+    if (temporal_match_strict) {
+      stop(sum(is.na(lyr_date)), " points precede the first raster layer (",
+           format(min(layer_dates)), "); set temporal_match_strict = FALSE to use the first layer.")
+    }
+    lyr_date[is.na(lyr_date)] <- min(layer_dates)
+  }
+  lyr_idx <- match(lyr_date, layer_dates)
+  groups  <- split(seq_len(n), factor(lyr_idx, levels = seq_len(nlyr)))
+  
+  old_opt <- terra::terraOptions(threads = threads)
+  on.exit(terra::terraOptions(threads = old_opt$threads), add = TRUE)
+  
+  ref      <- raster[[1L]]                      # all layers share one grid
+  cell_own <- terra::cellFromXY(ref, xy)        # NA outside extent
+  result   <- rep(NA_real_, n)
+  
+  pb <- txtProgressBar(min = 0, max = nlyr, style = 3, file = stderr())
+  on.exit(close(pb), add = TRUE)
+  
+  
+  # fallback map: nearest valid cell for every point, for one valid-cell set
+  cache_valid <- NULL
+  cache_cell  <- NULL
+  cache_dist  <- NULL
+  
+  for (r in seq_len(nlyr)) {
+    idx <- groups[[r]]
+    if (length(idx)) {
+      vals <- terra::values(raster[[r]], mat = FALSE)
+      v    <- vals[cell_own[idx]]
+      miss <- which(is.na(v))
+      
+      if (length(miss)) {
+        valid_r <- which(!is.na(vals))
+        if (length(valid_r)) {
+          if (!identical(valid_r, cache_valid)) {
+            nn <- FNN::get.knnx(terra::xyFromCell(ref, valid_r), xy, k = 1L)
+            cache_valid <- valid_r
+            cache_cell  <- valid_r[nn$nn.index[, 1L]]
+            cache_dist  <- nn$nn.dist[, 1L]
+          }
+          pts <- idx[miss]
+          ok  <- cache_dist[pts] <= max_dist
+          v[miss[ok]] <- vals[cache_cell[pts[ok]]]
+        }
+      }
+      result[idx] <- v
+    }
+    setTxtProgressBar(pb, r)
+  }
+  return(result)
+}
+#===============================================================================
+
 #' California Albers Projection with units in km
 #'
 #'
-calAlbersKm <- function() {
+getCalAlbersKm <- function() {
   return(sf::st_crs("+proj=aea +lat_0=0 +lon_0=-120 +lat_1=34 +lat_2=40.5 +x_0=0 +y_0=-4000000 +datum=NAD83 +units=km +no_defs"))
 }
 
 
-#' Wrapper around st_within for logical indexing
+#' Wrap st_within to logical vector instead of indices
 #'
-#'
+#' @param x: sf object
+#' @param y: sf obje
 #'
 #'
 stWithinLogical <- function(x, y) {
@@ -32,6 +154,150 @@ stWithinLogical <- function(x, y) {
   return(lengths(st_within(x, y)) > 0)
 }
 
+
+
+
+#' Query raster values at given locations
+#'
+#' Read coordinates of point geometries from raster and if date column exists,
+#' extract values only for those specific dates.
+queryRaster <- function(sf_frame, raster, threads = 4L) {
+  
+  checkmate::assertClass(sf_frame, "sf")
+  checkmate::assertClass(raster, "SpatRaster")
+  checkmate::assertSubset(c("geometry", "date"), colnames(sf_frame))
+  checkmate::assertClass(sf_frame$date, "Date")
+  
+  message(sprintf("Query raster %s...", basename(terra::sources(raster))))
+  
+  if (st_crs(sf_frame) != st_crs(crs(raster))) {
+    message("Adjust crs...")
+    sf_frame <- st_transform(sf_frame, st_crs(crs(raster)))
+  }
+  
+  pts <- st_geometry(sf_frame)
+  pts_vect <- vect(pts)
+  
+  layer_dates <- matchRasterDates(sf_frame$date, as.Date(names(raster)))
+  checkmate::assertClass(layer_dates, "Date")
+  stopifnot(length(layer_dates) == nrow(sf_frame), !anyNA(layer_dates))
+  
+  old_opt <- terraOptions(threads = threads)
+  on.exit(terraOptions(threads = old_opt$threads), add = TRUE)
+  
+  unique_layers <- unique(layer_dates)
+  n_lyr <- length(unique_layers)
+  
+  message("Query ", n_lyr, " layers in ", basename(sources(raster)), " (terra threads = ", threads, ")...")
+  
+  pb <- txtProgressBar(min = 0, max = n_lyr, style = 3, file = stderr())
+  on.exit(close(pb), add = TRUE)
+  
+  # chunked multi-layer extract so we can update the progress bar
+  chunk_size <- max(1L, ceiling(n_lyr / 20L))   # ~20 progress updates
+  chunks <- split(unique_layers, ceiling(seq_along(unique_layers) / chunk_size))
+  
+  result_queries <- rep(NA_real_, length(pts))
+  col_map <- match(layer_dates, unique_layers)
+  
+  done <- 0L
+  for (ch in chunks) {
+    r_sub <- raster[[as.character(ch)]]
+    extracted <- terra::extract(r_sub, pts_vect, ID = FALSE)
+    
+    for (j in seq_along(ch)) {
+      global_j <- match(ch[j], unique_layers)
+      rows <- which(col_map == global_j)
+      result_queries[rows] <- extracted[rows, j]
+    }
+    
+    done <- done + length(ch)
+    setTxtProgressBar(pb, done)
+  }
+  
+  message("Queried ", basename(sources(raster)))
+  return(result_queries)
+}
+
+
+
+#' Get a Data.Frame with lagged values for each row in input frame
+#'
+#' @param sf_frame Simple Feature data frame
+#' @param raster Spat raster with values to query. Time and name should be dates.
+#' @param lag_days Number of days for lags to query
+#' @param colname_prefix A string of an optional prefix to add, say tmax_lag_1 instead of lag_1 for prefix 'tmax_' ('_' explicit)
+#'
+queryLaggedValues <- function(sf_frame, raster, lag_days = 7L) {
+  
+  checkmate::assert(all(c("geometry", "date") %in% colnames(sf_frame)))
+  pts_vect <- vect(st_transform(sf_frame, crs(raster)))
+  dates_query <- sf_frame$date
+  raster_dates <- terra::time(raster)
+  
+  lag_cols <- paste0("lag_", seq(from = lag_days, to = 1L))
+  result <- matrix(NA_real_, nrow = nrow(sf_frame), ncol = lag_days, dimnames = list(NULL, lag_cols))
+  valid_rows <- which(!is.na(dates_query)) # some lags may past data window
+  groups <- split(valid_rows, as.character(dates_query[valid_rows]))
+  
+  message(sprintf("Query lags (%d days), for %d observations in %s with %d groups",
+                  lag_days, nrow(sf_frame), basename(terra::sources(raster)), length(groups)))
+  
+  pb <- txtProgressBar(min = 0, max = length(groups), style = 3)
+  on.exit(close(pb), add = TRUE)
+  
+  for (step in seq_along(groups)) {
+    date_string <- names(groups)[[step]]
+    idx <- groups[[step]]
+    date_query <- as.Date(date_string)
+    target_dates <- seq.Date(from = date_query - lag_days, to = date_query - 1L, by = "day")
+    
+    col_idx <- match(target_dates, raster_dates)
+    has_col <- !is.na(col_idx)
+    if (any(has_col)) {
+      vals <- terra::extract(raster[[col_idx[has_col]]], pts_vect[idx], ID = FALSE)
+      result[idx, has_col] <- as.matrix(vals)
+    }
+    
+    setTxtProgressBar(pb, step)
+  }
+  result <- as.data.frame(result)
+  checkmate::assert(nrow(result) == nrow(sf_frame))
+  return(result)
+}
+
+
+
+imputeRaster <- function(data, vars) {
+  
+  for (var in vars) {
+    na_idx <- which(is.na(data[[var]]))
+    if (length(na_idx) == 0) next
+    
+    vals <- queryNearestRasterValue(data[na_idx, c("date", "geometry")], readFile(paste0(var, ".tif")))
+    data[[var]][na_idx] <- vals
+  }
+  return(data)
+}
+
+
+imputeEcoz <- function(sf_frame, ecoz) {
+  
+  checkmate::assertClass(sf_frame ,"sf")
+  checkmate::assertClass(ecoz, "sf")
+  checkmate::assert(all(c("region", "geometry") %in% colnames(sf_frame)))
+  
+  na_frame <- filter(sf_frame, is.na(region))
+  message(sprintf("Impute %d NA values for Ecozones (%d distinct locations)...",
+                  nrow(na_frame), nrow(distinct(na_frame, geometry, .keep.all = TRUE))))
+  query_points <- na_frame |>
+    pull(geometry)
+  
+  idx_nearest <- st_nearest_feature(st_transform(query_points, st_crs(ecoz)), ecoz)
+  to_impute <- ecoz$region[idx_nearest]
+  
+  return(mutate(sf_frame, region = replace(region, is.na(region), to_impute)))
+}
 
 #' Add raster values to sf frame of point locations
 #'
@@ -62,95 +328,6 @@ addRastToSfPoint <- function(sf_frame, raster_name, colname) {
 }
 
 
-#' Query raster values at given locations
-#'
-#' Read coordinates of point geometries from raster and if date column exists,
-#' extract values only for those specific dates.
-#' 
-#' @param sf_frame sf frame with point geometries
-#' @param raster the raster object to be queried
-#'
-queryRaster <- function(sf_frame, raster) {
-  
-  checkmate::assertClass(sf_frame, "sf")
-  checkmate::assertClass(raster, "SpatRaster")
-  checkmate::assert("geometry" %in% colnames(sf_frame))
-  
-  crs_frame <- st_crs(sf_frame)
-  crs_raster <- st_crs(crs(raster))
-  
-  # cheaper to transform frame than raster
-  if (crs_frame != crs_raster) {
-    sf_frame <- st_transform(sf_frame, crs_raster)
-  }
-  
-  if ("date" %in% colnames(sf_frame)) {
-    checkmate::assertClass(sf_frame$date, "Date")
-    raster_dates <- as.Date(names(raster))
-    # TODO: fallback time
-    idx_layer <- matchRasterDates(query_dates = sf_frame$date, raster_dates)
-    checkmate::assert(length(idx_layer) == nrow(sf_frame))
-    checkmate::assert(!any(is.na(idx_layer)))
-    
-    values <- terra::extract(raster, vect(sf_frame), layer = idx_layer, ID = FALSE) |>
-      unlist()
-  } else {
-    values <- terra::extract(raster[[1]], vect(sf_frame$geometry), xy = FALSE, ID = FALSE) |>
-      unlist()
-  }
-  
-  checkmate::assert(length(values) == nrow(sf_frame))
-  msg <- sprintf("queried %s", terra::sources(raster))
-  message(msg)
-  
-  return(values)
-}
-
-
-
-
-addRastToTbl <- function(dtbl, crs_dtbl, raster_name, colname) {
- 
-  
-  if ("date" %in% colnames(dtbl)) {
-    sf_frame <- st_as_sf(dtbl[, .(x,y, date)], coords = c("x", "y"), crs = crs_dtbl)
-  } else{
-    sf_frame <- st_as_sf(dtbl[, .(x,y)], coords = c("x", "y"), crs = crs_dtbl)
-  }
-  
-  raster <- readFile(raster_name)
-  values <- queryRaster(sf_frame, raster)
-  
-  checkmate::assert(length(values) == nrow(dtbl))
-  dtbl[, (colname) := values]
-  
-  return(dtbl)
-}
-
-
-#' Match the raster dates to the nearest query date
-#'
-#' If there is no exact match of query date in raster dates select the date
-#' that is nearest in absolute value.
-#' 
-#' @param query_dates vector of Dates to be queried
-#' @param raster_dates vector of raster dates (by construction the name of layers typically)
-#' @param return_idx if TRUE return index in of raster_dates, otw. return date. By default TRUE
-#'
-matchRasterDates <- function(query_dates, raster_dates, return_idx = TRUE) {
-  
-  checkmate::assertClass(query_dates, "Date")
-  checkmate::assertClass(raster_dates, "Date")
-  
-  idx <- sapply(query_dates, function(dt) which.min(abs(raster_dates - dt)))
-  if (return_idx) {
-    return(idx)
-  } else {
-    return(raster_dates[idx])
-  }
-}
-
-  
 
 
 #' return raster resolution in km
@@ -195,6 +372,7 @@ aggSpatTemp <- function(raster, tmp_res = NULL, spat_res = NULL, func_tmp = NULL
   checkmate::assertNumeric(spat_res, null.ok = TRUE)
   checkmate::assertFunction(func_tmp, null.ok = TRUE)
   checkmate::assertFunction(func_spat, null.ok = TRUE)
+  
   raster_agg <- raster
   if (!is.null(tmp_res)) {
     checkmate::assert(has.time(raster))
@@ -279,18 +457,20 @@ getRoadDistance <- function(sf_frame) {
   }
   
   distance <- getNearestDistance(st_geometry(sf_frame), roads)
-  message("queried road distance")
-  
+
   return(distance)
 }
 
 
 addRoadDistance <- function(sf_frame) {
   
+  message("Compute road distance...")
   checkmate::assertClass(sf_frame, "sf")
   checkmate::assertClass(st_geometry(sf_frame), "sfc_POINT")
   
   distance <- getRoadDistance(sf_frame) / 1000 # km
+  
+  message("Finished road distance computation")
   return(dplyr::mutate(sf_frame, distance_road = distance))
 }
 
@@ -306,7 +486,7 @@ getCoastDistance <- function(sf_frame) {
   }
   
   distance <- getNearestDistance(st_geometry(sf_frame), coastline)
-  message("queried coast distance")
+  message("Queried coast distance")
   return(distance)
 }
 
@@ -320,29 +500,7 @@ addCoastDistance <- function(sf_frame) {
   return(dplyr::mutate(sf_frame, distance_coast = distance ))
 }
 
-addCoastDistanceTbl <- function(dtbl, crs_dtbl, colname = "distance_coast") {
-  
-  checkmate::assertDataTable(dtbl)
-  checkmate::assert(all(c("x", "y") %in% colnames(dtbl)))
-  
-  sf_frame <- st_as_sf(dtbl[, .(x, y)], coords = c("x", "y"), crs = crs_dtbl)
-  values <- getCoastDistance(sf_frame) / 1000
-  
-  checkmate::assert(length(values) == nrow(dtbl))
-  #dtbl[, (colname) := values]
-  data.table::set(dtbl, j = colname, value = values)
-  return(dtbl)
-}
 
-
-getEcozRaster <- function() {
-  
-  ecoz <- readFile("ecoz.gpkg")
-  checkmate::assert("region" %in% colnames(ecoz))
-  
-  rast_tmplt <- rast(vect(ecoz), resolution = 1000)
-  return(rasterize(vect(ecoz), rast_tmplt, field = "region"))
-}
 
 
 cropToLargestPoly <- function(sf_frame, n_largest = 1) {
@@ -362,6 +520,7 @@ cropToLargestPoly <- function(sf_frame, n_largest = 1) {
 addEcozToSf <- function(sf_frame, ecoz) {
   
   checkmate::assertClass(sf_frame, "sf")
+  message("Add Ecozones to data...")
   
   ecoz <- ecoz |>
     st_transform(st_crs(sf_frame)) 
@@ -370,24 +529,6 @@ addEcozToSf <- function(sf_frame, ecoz) {
 
   message("joined ecoz to data")
   return(result)
-}
-
-
-
-addEcozTbl <- function(dtbl, crs_dtbl, ecoz) {
-  
-  checkmate::assertClass(dtbl, "data.table")
-  checkmate::assert(all(c("x", "y") %in% colnames(dtbl)))
-  checkmate::assertClass(crs_dtbl, "crs")
-  
-  sf_frame <- st_as_sf(dtbl[, .(x, y)], coords = c("x", "y"), crs = crs_dtbl)
-  sf_frame <- addEcozToSf(sf_frame, ecoz) |>
-    filter(!is.na(region))
-  
-  checkmate::assert(nrow(dtbl) == nrow(sf_frame))
-  dtbl[, region := sf_frame$region]
-  
-  return(dtbl)
 }
 
 
@@ -400,4 +541,26 @@ getMainlandMask <- function() {
     cropToLargestPoly()
   
   return(st_union(rbind(mex, usa)))
+}
+
+#' Match the raster dates to the nearest query date
+#'
+#' If there is no exact match of query date in raster dates select the date
+#' that is nearest in absolute value.
+#' 
+#' @param query_dates vector of Dates to be queried
+#' @param raster_dates vector of raster dates (by construction the name of layers typically)
+#' @param return_idx if TRUE return index in of raster_dates, otw. return date. By default TRUE
+#'
+matchRasterDates <- function(query_dates, raster_dates, return_idx = FALSE) {
+  
+  checkmate::assertClass(query_dates, "Date")
+  checkmate::assertClass(raster_dates, "Date")
+  
+  idx <- sapply(query_dates, function(dt) which.min(abs(raster_dates - dt)))
+  if (return_idx) {
+    return(idx)
+  } else {
+    return(raster_dates[idx])
+  }
 }
