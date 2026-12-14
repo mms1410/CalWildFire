@@ -13,12 +13,19 @@ library(rnaturalearth)
 source(path(here(), "R", "utils", "utils_io.R"))
 source(path(here(), "R", "utils", "utils_geocomp.R"))
 #-------------------------------------------------------------------------------
-config <- readYaml("config")
+config <- readYaml("data")
+settings <- readYaml("settings")
 
-ecoz_url <- config$data$ecoz$url
-coastline_url <- config$data$coastline$url
-ca_crs <- st_crs(config$crs)
-destination_dir <- dir_create(reduceYamlPath(config$paths$dir_aux))
+ecoz_url <- config$ecoz$url
+checkmate::assertString(ecoz_url)
+
+coastline_url <- config$coastline$url
+checkmate::assertString(coastline_url)
+
+ca_crs <- st_crs(settings$crs)
+checkmate::assertClass(ca_crs, "crs")
+
+destination_dir <- dir_create(reduceYamlPath(settings$paths$dir_aux))
 
 getState <- function(state_name) {
   return(USAboundaries::us_states(states = state_name, resolution = "high") |>
