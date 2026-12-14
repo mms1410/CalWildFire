@@ -200,7 +200,7 @@ getMeshInfo <- function(spat_mesh, infoString = TRUE) {
 }
 
 
-getDateSeq <- function(year_start, year_end, by) {
+getDateSeq <- function(year_start, year_end, by, add_end = TRUE) {
   
   checkmate::assertInteger(year_start)
   checkmate::assertInteger(year_end)
@@ -210,22 +210,24 @@ getDateSeq <- function(year_start, year_end, by) {
   date_end <- lubridate::make_date(year_end, 12, 31)
   
   dates_seq <- seq.Date(from = date_start, to = date_end, by = by)
-  if (dates_seq[length(dates_seq)] != date_end) {
-    dates_seq <- c(dates_seq, date_end)
+  if (add_end) {
+    if (dates_seq[length(dates_seq)] != date_end) {
+      dates_seq <- c(dates_seq, date_end)
+    }
   }
   return(dates_seq)
 }
 
 
 
-initTempMesh <- function(year_start, year_end, by, d = 2) {
+initTempMesh <- function(year_start, year_end, by, d = 2, add_end = TRUE) {
   
   checkmate::assertIntegerish(year_start)
   checkmate::assertIntegerish(year_end)
   checkmate::assert(year_start <= year_end)
   checkmate::assert(d %in% c(1,2))
 
-  date_seq <- getDateSeq(year_start, year_end, by)
+  date_seq <- getDateSeq(year_start, year_end, by, add_end)
   return(fm_mesh_1d(as.numeric(date_seq), d = d))
 }
 
