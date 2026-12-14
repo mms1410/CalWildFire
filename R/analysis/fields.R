@@ -18,7 +18,7 @@ source(path(here(), "R", "analysis", "components.R"))
 set.seed(123)
 
 args_commandline <- commandArgs(trailingOnly = TRUE)
-variablename <- args_commandline[1]
+variablename <- args_commandline[1] <- "ppt"
 checkmate::assertChoice(variablename, c("ppt", "tmax", "vs"))
 
 config_analysis <- readYaml("analysis")
@@ -32,17 +32,16 @@ assertSubset("by", names(mesh_temp_spec))
 
 bru_spec <- config_field[[variablename]]
 
-config_general <- readYaml("config")
-train_years <- seq(config_general$start_train, config_general$end_train)
+settings <- readYaml("settings")
+train_years <- seq(settings$start_train, settings$end_train)
 #!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 train_and_test_years <- seq(2004, 2010)
 train_years <- seq(2004, 2009)
 #!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-
 graph_ecoz <- readFile("ecoz_mld.adj")
 crs_km <- getCalAlbersKm()
 
-paths <- config_general$paths
+paths <- settings$paths
 destination_dir <- reduceYamlPath(paths$dir_fits)
 cache_dir <- reduceYamlPath(paths$dir_cache)
 data_dir <- reduceYamlPath(paths$dir_grid)
@@ -60,7 +59,7 @@ bru_options_set(verbose = TRUE,
 
 
 mesh_temporal_d2 <- initTempMesh(head(train_and_test_years, 1), tail(train_and_test_years, 1),  mesh_temp_spec$by , 2)
-mesh_temporal_d1 <- initTempMesh(head(train_and_test_years, 1), tail(train_and_test_years, 1),  mesh_temp_spec$by , 1)
+mesh_temporal_d1 <- initTempMesh(head(train_and_test_years, 1), tail(train_and_test_years, 1),  mesh_temp_spec$by , 1, add_end =  FALSE)
 
 mesh_spat_path <- path(reduceYamlPath(paths$dir_mesh), paste0(mesh_spat_spec, ".rds"))
 assertFileExists(mesh_spat_path)
@@ -100,14 +99,15 @@ train_ips <- readFile(cache_ips) |>
   select(date, region ,region_idx, all_of(variablename))
 #-------------------------------------------------------------------------------
 data_train <- dplyr::bind_rows(train_fires, train_ips) |>
-  mutate(woy = lubridate::isoweek(date))
+  mutate(woy = lubridate::isoweek(date),
+         time = as.numeric(date))
 #===============================================================================
 #                                 Field Model
 #===============================================================================
 cmp_intercept <- initCmpIntercept(variablename)
 cmp_base <- c(cmp_intercept)
 form_base <- as.formula(sprintf("%s ~ Intercept_%s", variablename, variablename))
-# #-------------------------------------------------------------------------------
+#-------------------------------------------------------------------------------
 # separable kronecker model
 spde_kron <- inla.spde2.pcmatern(mesh_spatial,
                                 prior.sigma = unlist(bru_spec$prior_sigma),
