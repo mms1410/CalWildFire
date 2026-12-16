@@ -5,11 +5,13 @@ library(appeears)
 #-------------------------------------------------------------------------------
 source(path(here(), "R", "utils", "utils_io.R"))
 #-------------------------------------------------------------------------------
-config <- readYaml("config")
-paths <- config$paths
+config <- readYaml("data")
+settings <- readYaml("settings")
 
-destination_dir <- reduceYamlPath(paths$dir_raw)
-log_file <- reduceYamlPath(config$paths$file_appeears_log)
+paths <- settings$paths
+destination_dir <- dir_create(reduceYamlPath(paths$dir_raw))
+
+log_file <- reduceYamlPath(paths$file_appeears_log)
 checkmate::assertFileExists(log_file)
 #-------------------------------------------------------------------------------
 dotenv::load_dot_env()
@@ -41,15 +43,24 @@ if (length(unique(submitted$key)) < nrow(submitted)) {
 }
 
 for (row in seq_along(submitted$key)) {
-  task <- submitted[row, ]
-  id <- task$task_id
-  message("Check request ", task$task_id, "...")
+  
+  task_frame <- submitted[row, ]
+  id <- task_frame$task_id
+  
+  message("Check request ", id, "...")
   task_info <- appeears::rs_list_task(id, user)
   status <- task_info$status
+  
   if (status == "pending") {
     message("  -Task ", id, " is still pending, check next log entry...")
   } else if (status == "processing") {
     message("  -Task ", id, "is being processed right now, check next log entry...")
+  } else if (status == "done") {
+    destination <- dir_create(path(destination_dir, task_frame$task))
+    appeears::rs_transfer(task_id = id,
+                  user = user,
+                  path = destination,
+                  verbose = TRUE)
   } else {
     message("  -For task ", id, " some unhandled status '", status, "' is encountered, go to next log entry...")
   }

@@ -9,13 +9,20 @@ library(sf)
 #-------------------------------------------------------------------------------
 source(path(here(), "R", "utils", "utils_io.R"))
 #-------------------------------------------------------------------------------
-config <- readYaml("config")
-years <- config$start_year:config$end_year
-prism_url <- config$data$prism$url
-prism_variables <- config$data$prism$variables
+config <- readYaml("data")
+settings <- readYaml("settings")
+years <- settings$start_year:settings$end_year
+
+prism_url <- config$prism$url
+checkmate::assertString(prism_url)
+
+prism_variables <- config$prism$variables
+checkmate::assertSubset(prism_variables, c("tmax", "ppt", "vpdmax"))
 
 ca_mld <- readFile("ca_mld.gpkg")
-destination_dir <- dir_create(reduceYamlPath(config$paths$dir_raw))
+checkmate::assertClass(ca_mld, "sf")
+
+destination_dir <- dir_create(reduceYamlPath(settings$paths$dir_raw))
 #-------------------------------------------------------------------------------
 page <-  read_html(prism_url)
 folders_server <- page |>

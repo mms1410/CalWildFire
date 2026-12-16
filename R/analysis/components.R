@@ -3,19 +3,55 @@ library(INLA)
 library(inlabru)
 library(INLAspacetime)
 #-------------------------------------------------------------------------------
+initCmpLags <- function(lag_names) {
+  
+  checkmate::assertCharacter(lag_names)
+  
+  terms <- paste0("effect_", lag_names, "(", lag_names, " , model = 'linear')")
+  terms <- c("-1", terms)
+  
+  form <- reformulate(terms, response = NULL)
+  
+  return(bru_comp_list(form))
+}
+
+
+initCmpBYM <- function(what, adj_graph, colname = "idx_region") {
+  
+  checkmate::assertString(what)
+  checkmate::assertClass(adj_graph, "dgCMatrix")
+  checkmate::assertString(colname)
+  
+  adj_name <- deparse(substitute(adj_graph))
+  
+  form <- as.formula(sprintf("~ -1 + effect_%s(%s,
+                             model = 'bym2',
+                             graph = %s,
+                             constr = TRUE)",
+                             what, colname, adj_name))
+  
+  return(bru_comp_list(form))
+}
+
+initCmpLinear <- function(variable_name) {
+ 
+  checkmate::assertString(variable_name)
+   
+  form <- as.formula(sprintf("~ -1 + effect_%s(%s, model = 'linear')", variable_name, variable_name))
+  
+  return(bru_comp_list(form))
+}
+
 
 #' Wrap 'Intercept' component into component list
 #'
 #' @param name This name will be added to the component to be able to differentiate between, say, 'Intercept_tmax' vs. 'Intercep_vpdmax'
 #' @param precn Small prior precision to be added. Defaults to 1e-3
 #'
-initCmpIntercept <- function(variable_name = "", prec = 1e-3) {
+initCmpIntercept <- function(prec = 1e-3) {
   
-  checkmate::assertString(variable_name)
+  form <- as.formula(sprintf("~ -1 + Intercept(1, prec.linear = %f)", prec))
   
-  suffix <- if (nzchar(variable_name)) paste0("_", variable_name) else ""
-  
-  form <- as.formula(sprintf("~ -1 + Intercept%s(1, prec.linear = %f)", suffix, prec))
   return(bru_comp_list(form))
 }
 
@@ -23,48 +59,28 @@ initCmpIntercept <- function(variable_name = "", prec = 1e-3) {
 
 #' Wrap 'effect_elevation' into component list
 #'
-#' @param variable_name This name will be added to the component to be able to differentiate between, say, 'effect_elevation_tmax' vs. 'effect_elevation_vpdmax'
-#'
-initCmpElevation <- function(variable_name = "") {
+initCmpElevation <- function() {
   
-  suffix <- if (nzchar(variable_name)) paste0("_", variable_name) else ""
-  
-  form <- as.formula(sprintf("~ -1 + effect_elevation%s(elevation, replicate = region, model = 'rw2', scale.model = TRUE, constr = TRUE)", suffix))
+  form <- as.formula(~ -1 + effect_elevation(elevation,
+                             replicate = region, model = 'rw2', scale.model = TRUE, constr = TRUE))
   return(bru_comp_list(form))
 }
 
-#' Wrap 'effect_coast_distance' into component list
-#'
-#' @param variable_name This name will be added to the component to be able to differentiate between, say, 'effect_coast_distance_tmax' vs. 'effect_coast_distance_vpdmax'
-#'
-initCmpCoastDistance <- function(variable_name = "") {
+initCmpRW2 <- function(what, cyclic) {
   
-  suffix <- if (nzchar(variable_name)) paste0("_", variable_name) else ""
+  checkmate::assertString(what)
+  checkmate::assertFlag(cyclic)
   
-  form <- as.formula(sprintf("~ -1 + effect_coast_distance%s(distance_coast, replicate = region, model = 'rw2', scale.model = TRUE, constr = TRUE)", suffix))
+
+  form <- as.formula(sprintf("~ -1 + effect_%s(main = %s,
+                                           model = 'rw2',
+                                           scale.model = TRUE,
+                                           constr = TRUE,
+                                           cyclic = %s)",
+                      what, what, ifelse(cyclic, "TRUE", "FALSE")))
   return(bru_comp_list(form))
 }
 
-#' Component List for (discrete) Besag model.
-#'
-#' @param variable_name This name will be added to the component to be able to differentiate between, say, 'effect_besag_tmax' vs. 'effect_besag_vpdmax'
-#' @param adj_graph Adjacency Graph of regions describing the neigbourhood structure.
-#'
-initCmpBesag <- function(variable_name = "", adj_graph) {
-  
-  adj_name <- deparse(substitute(adj_graph))
-  
-  suffix <- if (nzchar(variable_name)) paste0("_", variable_name) else ""
-  
-  form <- as.formula(sprintf("~ -1 + effect_besag%s(main = region_idx,
-                                                    model = 'besag',
-                                                    graph = %s,
-                                                    constr = TRUE,
-                                                    scale.model = TRUE)",
-                             suffix, adj_name))
-  
-  return(bru_comp_list(form))
-}
 #-------------------------------------------------------------------------------
 
 #' Create a  INLA-SPDE field with AR1-Kronecker specification
@@ -148,24 +164,22 @@ initInteratedDiffusionSPDE <- function(mesh_spatial, mesh_temporal, priors_list)
 
 #' Create bru component list for the field effect of a Kronecker SPDE
 #'
-#' @param variable_name
 #' @param spde
 #' @param group_name
 #'
-initCmpKroneckerField <- function(variable_name, spde, group_name) {
+initCmpKroneckerField <- function(spde, group_name, cyclic = TRUE) {
   
-  checkmate::assertString(variable_name)
   checkmate::assertClass(spde, "inla.spde2")
+  checkmate::assertFlag(cyclic)
   
-  suffix <- if (nzchar(variable_name)) paste0("_", variable_name) else ""
-  
+
   var_name_spde <- deparse(substitute(spde))
 
-  form <- as.formula(sprintf("~ -1 + effect_field_kron%s(main = geometry,
+  form <- as.formula(sprintf("~ -1 + effect_field_kron(main = geometry,
                                                   model = %s,
                                                   group = %s,
-                                                  control.group = list(model = 'ar1', cyclic = TRUE))",
-                             suffix, var_name_spde, group_name))
+                                                  control.group = list(model = 'ar1', cyclic = %s))",
+                             var_name_spde, group_name, ifelse(cyclic, "TRUE", "FALSE")))
   return(bru_comp_list(form))
 }
 
@@ -173,24 +187,19 @@ initCmpKroneckerField <- function(variable_name, spde, group_name) {
 
 #' Create a bru component list for the field effect of a Diffusion SPDE
 #'
-#' @param variable_name The variabe name to be added to specify the effect
 #' @param model One of 102, 202, etc. as in https://doi.org/10.57645/20.8080.02.13
 #' @param spde The spde specification generated with INLAspacetime stModel.define
 #'
-initCmpDiffusionField <- function(variable_name = "", model, spde){
+initCmpDiffusionField <- function(model, spde){
   
-  
-  checkmate::assertString(variable_name)
   checkmate::assertChoice(model, c("102", "121","202", "220"))
   checkmate::assertClass(spde, "stModel_cgeneric")
   
   spde_spec <- deparse(substitute(spde))
-  suffix <- if (nzchar(variable_name)) paste0("_", variable_name) else ""
-  field_spec <- paste0(model,suffix)
+
   
-  
-  form <- as.formula(sprintf("~ -1 + effect_field_%s(main = list(space = geometry, time = time),
-                                                         model = %s)", field_spec, spde_spec))  
+  form <- as.formula(sprintf("~ -1 + effect_field(main = list(space = geometry, time = time),
+                                                         model = %s)", model, spde_spec))  
   
   return(bru_comp_list(form))
 }

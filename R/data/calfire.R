@@ -31,8 +31,8 @@ calfire <- esri2sf(calfire_url)
 
 fires <- calfire |> 
   st_set_geometry("geometry") |>
-  mutate(alarm_date = as.Date(lubridate::as_datetime(ALARM_DATE / 1000)),
-         cont_data = as.Date(lubridate::as_datetime(CONT_DATE / 1000))) |>  #  alarm-date is (base 1970-01-01) timestamp in ms
+  mutate(date = as.Date(lubridate::as_datetime(ALARM_DATE / 1000)),
+         cont_date = as.Date(lubridate::as_datetime(CONT_DATE / 1000))) |>  #  alarm-date is (base 1970-01-01) timestamp in ms
   filter(!is.na(alarm_date) & !is.na(cont_date),
          year(date) >= start_year,
          year(date) <= end_year,

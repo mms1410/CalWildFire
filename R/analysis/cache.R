@@ -12,7 +12,7 @@ option_list <- list(
   make_option(c("-w", "--what"),
               type = "character",
               default = NULL,
-              help = "For which part of training data (fires or ips) cached data to assemble.",
+              help = "For which part of training data (fires or ips) create data cache.",
               metavar = "CHARACTER"),
   make_option(c("-l", "--lag"),
               type = "character",
@@ -55,7 +55,7 @@ all_vars <- c("vs", "ppt", "tmax")
 cache_years <- seq(2004, 2024) # TODO: complete training period
 #!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 spec_temp <- paste0(head(cache_years, 1), "-", tail(cache_years, 1))
-message(sprintf("debug info: time window: %d-%d", head(cache_years, 1), tail(cache_years, 1)))
+message(sprintf("Time window: %d-%d...", head(cache_years, 1), tail(cache_years, 1)))
 #===============================================================================
 #                                 Integration Points
 #===============================================================================
@@ -68,7 +68,7 @@ if (what == "ips") {
   checkmate::assertString(by, pattern = "^\\d+ (days|weeks)$")
   spec_mesh_spat_int <- config$intensity$mesh_spat_int
   
-  spec_file_ips <- paste0(spec_temp, "_", spec_mesh_spat_int, ".rds")
+  spec_file_ips <- paste0(spec_temp, "_", spec_mesh_spat_int)
 
   mesh_temporal <- initTempMesh(head(cache_years, 1),
                               tail(cache_years, 1),
@@ -82,7 +82,7 @@ if (what == "ips") {
 
   if (is.null(lag_var)) {
   
-    cache <- createDataCache(ips_query)
+    cache <- createDataCache(ips)
     saveRDS(cache, path(dir_cache, paste0("ips_", spec_file_ips)))
 
   } else {
@@ -90,24 +90,27 @@ if (what == "ips") {
     if (lag_var != "all") {
       
       raster <- readFile(paste0(lag_var, ".tif"))
-      lag_frame <- queryLaggedValues(ips_query, raster, lag_length)
-      colnames(lag_frame) <- paste0(lag_var,"_lag_", lag_length:1)
-      saveRDS(lag_frame, path(dir_cache, paste0("ips_lags_", lag_var, "_", spec_file_ips)))
+      lag_frame <- queryLaggedValues(ips_query, raster, lag_length, lag_var)
+      
+      result <- dplyr::bind_cols(ips, lag_frame)
+      
+      saveRDS(result, path(dir_cache, paste0("ips_lags_", lag_var, "_", spec_file_ips)))
     
     } else {
       
       message("Query lags for all variables (tmax, ppt, vs)")
-      result <- NULL
       
+      result <- NULL
       for (varname in all_vars) {
         
         message(sprintf("Query lags for %s...", varname))
         raster <- readFile(paste0(varname, ".tif"))
-        lag_frame <- queryLaggedValues(ips_query, raster, lag_length)
-        colnames(lag_frame) <- paste0(varname,"_lag_", lag_length:1)
-        
+        lag_frame <- queryLaggedValues(ips_query, raster, lag_length, varname)
+
         result <- dplyr::bind_cols(result, lag_frame)
       }
+      result <- dplyr::bind_cols(ips, lag_frame)
+      
       saveRDS(result, path(dir_cache, paste0("ips_lags_all_", spec_file_ips)))
     }
   }
@@ -117,7 +120,8 @@ if (what == "ips") {
 #===============================================================================
 if (what == "fires") {
   
-  spec_file_fires <- paste0(spec_temp, ".rds")
+  spec_file_fires <- spec_temp
+  
   fires <- readFile("calfire.gpkg") |>
     filter(lubridate::year(date) %in% cache_years)
   
@@ -131,24 +135,31 @@ if (what == "fires") {
     if (lag_var != "all") {
       
       raster <- readFile(paste0(lag_var, ".tif"))
-      lag_frame <- queryLaggedValues(fires, raster, lag_length)
-      colnames(lag_frame) <- paste0(lag_var,"_lag_", lag_length:1)
+      lag_frame <- queryLaggedValues(fires, raster, lag_length, lag_var)
+      
+      lag_frame$date <- fires$date
+      lag_frame$geometry <- fires$geometry
+      st_geometry(lag_frame) <- "geometry"
+      
       saveRDS(lag_frame, path(dir_cache, paste0("fires_lags_", lag_var, "_", spec_file_fires)))
       
     } else {
       
       message("Query lags for all variables (tmax, ppt, vs)")
-      result <- NULL
       
+      result <- NULL
       for (varname in all_vars) {
         
         message(sprintf("Query lags for %s...", varname))
         raster <- readFile(paste0(varname, ".tif"))
-        lag_frame <- queryLaggedValues(fires, raster, lag_length)
-        colnames(lag_frame) <- paste0(varname, "_lag_", lag_length:1)
-        
+        lag_frame <- queryLaggedValues(fires, raster, lag_length, varname)
         result <- dplyr::bind_cols(lag_frame, result)
       }
+      
+      result$date <- fires$date
+      result$geometry <- fires$geometry
+      st_geometry(result) <- "geometry"
+      
       saveRDS(result, path(dir_cache, paste0("fires_lags_all_", spec_file_fires)))
     }
   }

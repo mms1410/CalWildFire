@@ -18,12 +18,13 @@ library(appeears)
 #-------------------------------------------------------------------------------
 source(path(here(), "R", "utils", "utils_io.R"))
 #-------------------------------------------------------------------------------
-config <- readYaml("config")
-paths <- config$paths
+settings <- readYaml("settings")
+config <- readYaml("data")
+paths <- settings$paths
 
 ca_mld <- readFile("ca_mld.gpkg")
 destination_dir <- reduceYamlPath(paths$dir_raw)
-log_file <- reduceYamlPath(config$paths$file_appeears_log)
+log_file <- reduceYamlPath(paths$file_appeears_log)
 #-------------------------------------------------------------------------------
 dotenv::load_dot_env()
 checkmate::assert("APPEEARS_USERNAME" %in% names(Sys.getenv()),
@@ -36,8 +37,8 @@ if (user == "" || user_pwd == "") {
   stop("APPEEARS_USERNAME or APPEEARS_PWD not found in .env")
 }
 appeears::rs_set_key(user = user, password = user_pwd)
-query_start <- paste0(config$start_year, "-01", "-01")
-query_end <- paste0(config$end_year, "-12", "-31")
+query_start <- paste0(settings$start_year, "-01", "-01")
+query_end <- paste0(settings$end_year, "-12", "-31")
 available_products <- rs_products()
 #-------------------------------------------------------------------------------
 write_task_log <- function(task_id, item, config_item, query_start, query_end, logfile) {
@@ -61,11 +62,12 @@ write_task_log <- function(task_id, item, config_item, query_start, query_end, l
   }
 }
 
-for (item in names(config$data$appeears)) {
+for (item in names(config$modis)) {
   message("Setup Query for Item '", item, "' ...")
   
-  config_item <- config$data$appeears[[item]]
+  config_item <- config$modis[[item]]
   checkmate::assert(all(c("product", "layer") %in% names(config_item)))
+  
   available_layers <- rs_layers(config_item$product)
   checkmate::assert(config_item$layer %in% unlist(available_layers$Layer))
   
