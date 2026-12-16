@@ -57,8 +57,6 @@ ecoz_mld <- readGeoZip(ecoz_url, ca_crs) |>
 
 st_write(ecoz_mld, path(destination_dir, "ecoz_mld.gpkg"), append = FALSE)
 
-spdep::nb2INLA(path(destination_dir, "ecoz_mld.adj"), spdep::poly2nb(ecoz_mld, queen = TRUE))
-
 adj_lookup <- data.frame(region_idx = 1:nrow(ecoz_mld),
                          region = ecoz_mld$region)
 
