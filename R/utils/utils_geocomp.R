@@ -228,9 +228,10 @@ queryRaster <- function(sf_frame, raster, threads = 4L) {
 #' @param lag_days Number of days for lags to query
 #' @param colname_prefix A string of an optional prefix to add, say tmax_lag_1 instead of lag_1 for prefix 'tmax_' ('_' explicit)
 #'
-queryLaggedValues <- function(sf_frame, raster, lag_days = 7L) {
+queryLaggedValues <- function(sf_frame, raster, lag_days = 7L, varname) {
   
   checkmate::assert(all(c("geometry", "date") %in% colnames(sf_frame)))
+  
   pts_vect <- vect(st_transform(sf_frame, crs(raster)))
   dates_query <- sf_frame$date
   raster_dates <- terra::time(raster)
@@ -262,7 +263,8 @@ queryLaggedValues <- function(sf_frame, raster, lag_days = 7L) {
     setTxtProgressBar(pb, step)
   }
   result <- as.data.frame(result)
-  checkmate::assert(nrow(result) == nrow(sf_frame))
+  colnames(result) <-  paste0(varname, "_", colnames(result))
+
   return(result)
 }
 
@@ -563,4 +565,16 @@ matchRasterDates <- function(query_dates, raster_dates, return_idx = FALSE) {
   } else {
     return(raster_dates[idx])
   }
+}
+
+getAdjGraph <- function(sf_poly) {
+  
+  checkmate::assertClass(sf_poly, "sf")
+  checkmate::assertClass(st_geometry(sf_poly), "sfc_MULTIPOLYGON")
+  checkmate::assert(ncol(sf_poly) == 2)
+  
+  neighbourhood <- spdep::poly2nb(sf_poly, queen = TRUE)
+  adj_graph <- as(spdep::nb2mat(neighbourhood, style = "B", zero.policy = TRUE), "dgCMatrix")
+  
+  return(adj_graph)
 }

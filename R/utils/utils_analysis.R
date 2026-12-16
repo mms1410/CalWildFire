@@ -13,6 +13,57 @@ source(path(getwd(), "R", "utils", "utils_geocomp.R"))
 #===============================================================================
 
 
+assembleIps <- function(file_cache, file_lags) {
+  
+  checkmate::assertFileExists(file_cache)
+  checkmate::assertFileExists(file_lags)
+  
+  ips_cache <- readFile(file_cache) |>
+    mutate(year = lubridate::year(date))
+  
+  ips_lags <- readFile(file_lags)
+  
+  checkmate::assert(nrow(ips_cache) == nrow(ips_lags))
+  checkmate::assert(all(ips_cache$time == ips_lags$time))
+  
+  ips <- bind_cols(ips_cache,
+                   st_drop_geometry(select(ips_lags, contains("_lag_"))))
+  
+  # TODO: integrate this step into cache.R
+  ips_plain <- fmesher::fm_int(domain = list(geometry = mesh_spatial,
+                                             time = mesh_temporal),
+                               samplers = ca_mld)
+  
+  checkmate::assert(nrow(ips_plain) == nrow(ips))
+  ips <- bind_cols(st_drop_geometry(select(ips_plain, setdiff(colnames(ips_plain), colnames(ips)))),
+                   ips)
+  
+  return(ips)
+}
+
+
+assembleFires <- function(file_cache, file_lags) {
+  
+  checkmate::assertFileExists(file_cache)
+  checkmate::assertFileExists(file_lags)
+  
+  fires_cache <- readFile(file_cache) |>
+    filter(lubridate::year(date) %in% train_years) |>
+    mutate(year = lubridate::year(date),
+           doy = lubridate::yday(date),
+           time = as.numeric(date))
+  
+  fires_lags <- readFile(file_lags) |>
+    filter(lubridate::year(date) %in% train_years)
+  
+  checkmate::assert(nrow(fires_cache) == nrow(fires_lags))
+  checkmate::assert(all(fires_cache$time == fires_lags$time))
+  
+  fires <- bind_cols(fires_cache,
+                     st_drop_geometry(select(fires_lags, contains("_lag_"))))
+  return(fires)
+}
+
 imputePredictionVariable <- function(sf_frame,varname, model) {
   
   checkmate::assertClass(sf_frame, "sf")
