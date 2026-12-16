@@ -13,7 +13,6 @@ gridmet:
   url: https://www.northwestknowledge.net/metdata/data/
   variables: vs
 modis:
-  appeears:
     evi:
       product: MOD13A1.061
       layer: _500m_16_days_EVI

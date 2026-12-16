@@ -1,8 +1,8 @@
 data_cache:
   # data names specify training + test periods
-  fires: fires_2004-2010.gpkg  # fire location and covariates
+  fires: fires_2004-2010.rds  # fire location and covariates
   fires_lags: fires_lags_all_2004-2010.rds  # lagged values for meterological covariates
-  ips: ips_2004-2010-1w_mesh_mld_3.gpkg  # int. point locations and covariates
+  ips: ips_2004-2010-1w_mesh_mld_3.rds  # int. point locations and covariates
   ips_lags: ips_lags_all_2004-2010-1w_mesh_mld_3.rds  # lagged values 
   
 out_of_sample_covariates:
@@ -12,8 +12,8 @@ out_of_sample_covariates:
   tmax: tmax_2004-2009-1w_mesh_mld_3_kron.r
   
 intensity:
-  mesh_spat_int: mesh_mld_3
-  mesh_spat_field: mesh_mld_3
+  mesh_spat_int: mesh_mld_3.rds
+  mesh_spat_field: mesh_mld_3.rds
   mesh_temporal:
     by: 1 weeks
   prior_temp: [1, 0.1]
@@ -22,7 +22,7 @@ intensity:
 
 fields:
   # single fields used to predict covariables for out of sample intensity prediction
-  mesh_spatial: mesh_mld_3
+  mesh_spatial: mesh_mld_3.rds
   mesh_temporal:
     by: 1 weeks
   ppt:
